@@ -247,6 +247,7 @@ struct SettingsForm {
     copy_on_select: bool,
     compose_bar: bool,
     logging: bool,
+    log_retention_days: u64,
     highlight: bool,
     strict_host_keys: bool,
     download_dir: Entity<TextInput>,
@@ -2548,6 +2549,7 @@ impl XcordApp {
             copy_on_select: self.settings.copy_on_select,
             compose_bar: self.settings.compose_bar,
             logging: self.settings.logging,
+            log_retention_days: self.settings.log_retention_days.max(1),
             highlight: self.settings.highlight,
             strict_host_keys: self.settings.host_key_policy == HostKeyPolicy::Strict,
             download_dir,
@@ -2625,6 +2627,7 @@ impl XcordApp {
         settings.copy_on_select = form.copy_on_select;
         settings.compose_bar = form.compose_bar;
         settings.logging = form.logging;
+        settings.log_retention_days = form.log_retention_days.clamp(1, 365);
         settings.highlight = form.highlight;
         settings.download_dir = form.download_dir.read(cx).value().trim().to_string();
         settings.download_ask = form.download_ask;
@@ -11893,6 +11896,62 @@ impl XcordApp {
                                     cx.notify();
                                 }),
                             ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgbc(theme.foreground))
+                                    .child(self.tr("Log retention (days)")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgbc(theme.muted))
+                                    .child(self.tr("Daily and 5 MB rotation; older files are deleted.")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(small_button("−", theme).on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(form) = &mut this.settings_form {
+                                        form.log_retention_days =
+                                            form.log_retention_days.saturating_sub(1).max(1);
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .w(px(38.))
+                                    .text_size(px(12.))
+                                    .text_color(rgbc(theme.foreground))
+                                    .child(format!("{}", form.log_retention_days)),
+                            )
+                            .child(small_button("+", theme).on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(form) = &mut this.settings_form {
+                                        form.log_retention_days =
+                                            (form.log_retention_days + 1).min(365);
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .child(

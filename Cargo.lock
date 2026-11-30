@@ -8362,6 +8362,7 @@ version = "0.1.8"
 dependencies = [
  "async-channel 2.5.0",
  "base64 0.22.1",
+ "chrono",
  "encoding_rs",
  "env_logger",
  "gpui",

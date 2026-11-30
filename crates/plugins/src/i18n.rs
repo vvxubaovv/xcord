@@ -166,6 +166,11 @@ const APP_ZH: &[(&str, &str)] = &[
     ("New chat", "新对话"),
     ("History", "历史"),
     ("Stop", "停止"),
+    ("Log retention (days)", "日志保存天数"),
+    (
+        "Daily and 5 MB rotation; older files are deleted.",
+        "按天和 5 MB 轮转；超过保存天数的文件会被删除。",
+    ),
     ("Import / Export", "导入导出"),
     ("Import / Export Connections", "导入 / 导出连接"),
     ("Export YAML", "导出 YAML"),
