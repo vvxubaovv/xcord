@@ -89,6 +89,11 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
+    pub fn grid_size(&self) -> (u16, u16) {
+        let metrics = self.metrics.get();
+        (metrics.cols, metrics.rows)
+    }
+
     pub fn new(
         workspace: Workspace,
         themes: Themes,

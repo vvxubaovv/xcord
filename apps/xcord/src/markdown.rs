@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{div, font, px, App, Div, Entity, Font, FontStyle, FontWeight, TextRun, UnderlineStyle};
@@ -682,6 +683,7 @@ pub struct MarkdownView {
     entities: Vec<Option<Entity<SelectableText>>>,
     kinds: Vec<u8>,
     table_entities: Vec<Vec<Vec<Entity<SelectableText>>>>,
+    last_update: Instant,
 }
 
 impl MarkdownView {
@@ -696,10 +698,18 @@ impl MarkdownView {
             entities: Vec::new(),
             kinds: Vec::new(),
             table_entities: Vec::new(),
+            last_update: Instant::now() - Duration::from_secs(1),
         }
     }
 
-    pub fn set_content(&mut self, source: String, theme: Theme, base_size: f32, cx: &mut App) {
+    pub fn set_content(
+        &mut self,
+        source: String,
+        theme: Theme,
+        base_size: f32,
+        streaming: bool,
+        cx: &mut App,
+    ) {
         let changed = self.source != source || self.base_size != base_size;
         self.source = source.clone();
         self.theme = theme;
@@ -707,11 +717,45 @@ impl MarkdownView {
         if !changed {
             return;
         }
+        // Rebuilding rich text entities for every streamed token is both
+        // wasteful and a source of re-entrant layout panics. Render the
+        // in-flight answer at a stable ~10 fps and always do a final update
+        // once the stream ends.
+        if streaming && self.last_update.elapsed() < Duration::from_millis(90) {
+            return;
+        }
+        self.last_update = Instant::now();
         self.blocks = parse(&source, &self.theme, base_size);
-        self.table_entities.clear();
+        let old_tables = std::mem::take(&mut self.table_entities);
         let mut table_entity_id = 0usize;
-        for block in &self.blocks {
+        for (block_index, block) in self.blocks.iter().enumerate() {
             if let MarkdownBlock::Table { rows, .. } = block {
+                let reusable = old_tables.get(block_index).filter(|old| {
+                    old.len() == rows.len()
+                        && old
+                            .iter()
+                            .zip(rows.iter())
+                            .all(|(old_row, row)| old_row.len() == row.len())
+                });
+                if let Some(old) = reusable {
+                    for (row_index, row) in rows.iter().enumerate() {
+                        for (column_index, cell) in row.iter().enumerate() {
+                            if let Some(entity) =
+                                old.get(row_index).and_then(|r| r.get(column_index))
+                            {
+                                let text = cell.clone();
+                                let size = (base_size - 0.5).max(9.0);
+                                let theme = self.theme.clone();
+                                entity.update(cx, |text_view, cx| {
+                                    text_view.set_text(text, cx);
+                                    text_view.set_style(rgbc(theme.foreground), size, cx);
+                                });
+                            }
+                        }
+                    }
+                    self.table_entities.push(old.clone());
+                    continue;
+                }
                 let mut row_entities = Vec::new();
                 for row in rows {
                     let mut cell_entities = Vec::new();

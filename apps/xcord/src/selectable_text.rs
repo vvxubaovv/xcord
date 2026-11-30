@@ -58,7 +58,35 @@ impl SelectableText {
     }
 
     pub fn set_runs(&mut self, runs: Vec<TextRun>, cx: &mut Context<Self>) {
-        self.runs = Some(runs);
+        let mut offset = 0usize;
+        let mut valid = true;
+        for run in &runs {
+            if run.len == 0 || !self.text.is_char_boundary(offset) {
+                valid = false;
+                break;
+            }
+            offset += run.len;
+            if offset > self.text.len() || !self.text.is_char_boundary(offset) {
+                valid = false;
+                break;
+            }
+        }
+        if offset != self.text.len() {
+            valid = false;
+        }
+        if !valid {
+            // A partially streamed markdown block can produce runs that do
+            // not cover the text yet. Fall back to plain text instead of
+            // letting StyledText panic mid-render.
+            log::warn!(
+                "selectable text run mismatch (text {} bytes, runs {} bytes)",
+                self.text.len(),
+                offset
+            );
+            self.runs = None;
+        } else {
+            self.runs = Some(runs);
+        }
         cx.notify();
     }
 

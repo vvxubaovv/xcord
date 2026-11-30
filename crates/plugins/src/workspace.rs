@@ -946,11 +946,14 @@ impl WorkspaceService for WorkspaceState {
                 let (current_cols, current_rows) = tab.terminal.size();
                 if current_cols != cols as usize || current_rows != rows as usize {
                     tab.terminal.resize(cols as usize, rows as usize);
-                    if let Some(transport) = &tab.transport {
-                        transport.resize(cols, rows);
-                    }
                     tab.scroll = tab.scroll.min(tab.terminal.scrollback_len());
                     resized = true;
+                }
+                // Always forward the size, even when the local grid already
+                // matches. The UI deliberately calls this twice after a drag
+                // so full-screen programs receive a final SIGWINCH.
+                if let Some(transport) = &tab.transport {
+                    transport.resize(cols, rows);
                 }
             }
         }

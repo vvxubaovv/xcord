@@ -11,12 +11,71 @@ mod terminal_view;
 mod text_input;
 mod transfer;
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
 use gpui::{
     px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions,
 };
 
+fn log_dir() -> PathBuf {
+    xcord_store::config_dir().join("logs")
+}
+
+fn init_logging() -> Option<PathBuf> {
+    let dir = log_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("xcord.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    if file.metadata().map(|meta| meta.len()).unwrap_or(0) > 5 * 1024 * 1024 {
+        let _ = file.set_len(0);
+    }
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .target(env_logger::Target::Pipe(Box::new(file)))
+        .format_timestamp_millis()
+        .init();
+    Some(path)
+}
+
+fn append_crash_log(path: Option<&Path>, text: &str) {
+    if let Some(path) = path {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{text}");
+            let _ = file.flush();
+        }
+    }
+    eprintln!("{text}");
+}
+
+fn install_panic_log(path: Option<PathBuf>) {
+    let path = path.map(std::sync::Arc::new);
+    std::panic::set_hook(Box::new(move |info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let message = format!("PANIC: {info}\n\n{backtrace}");
+        log::error!("{message}");
+        append_crash_log(path.as_deref().map(|path| path.as_path()), &message);
+    }));
+}
+
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let log_path = init_logging();
+    install_panic_log(log_path.clone());
+    log::info!(
+        "Xcord {} starting (pid {})",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    );
+    if let Some(path) = &log_path {
+        log::info!("log file: {}", path.display());
+    }
 
     Application::new().run(|cx: &mut App| {
         // First launch: 75% of the actual display width, keeping the same

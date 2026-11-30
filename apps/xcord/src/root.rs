@@ -376,6 +376,7 @@ pub struct XcordApp {
     login_runs: RefCell<HashMap<TerminalId, LoginRun>>,
     login_started: RefCell<HashSet<TerminalId>>,
     resize: Option<ResizeState>,
+    last_terminal_dims: Cell<Option<(TerminalId, u16, u16)>>,
 
     automation: Automation,
     automation_open: bool,
@@ -643,6 +644,7 @@ impl XcordApp {
             login_runs: RefCell::new(HashMap::new()),
             login_started: RefCell::new(HashSet::new()),
             resize: None,
+            last_terminal_dims: Cell::new(None),
             automation,
             automation_open: false,
             automation_scripts: Vec::new(),
@@ -977,6 +979,27 @@ impl XcordApp {
             .filter(|id| self.tabs.iter().any(|tab| tab.id == *id));
         if self.active.is_none() {
             self.active = self.tabs.first().map(|tab| tab.id);
+        }
+        if let Some(id) = self.active {
+            let (cols, rows) = self.terminal.read(cx).grid_size();
+            if cols > 0 && rows > 0 {
+                let current = (id, cols, rows);
+                if self.last_terminal_dims.replace(Some(current)) != Some(current) {
+                    let workspace = self.workspace.clone();
+                    // The first window_change happens from the terminal paint.
+                    // Send a second one after the drag settles so full-screen
+                    // programs such as less reprocess SIGWINCH at the final size.
+                    cx.spawn(async move |_, _| {
+                        Timer::after(Duration::from_millis(140)).await;
+                        workspace.resize(id, cols, rows);
+                    })
+                    .detach();
+                }
+            } else {
+                self.last_terminal_dims.set(None);
+            }
+        } else {
+            self.last_terminal_dims.set(None);
         }
         // Keep the copilot context pinned to the tab the UI currently shows,
         // except while a response is streaming: opening another connection
@@ -2948,7 +2971,13 @@ impl XcordApp {
             if message.role != "AI" || message.role.starts_with("Tool") {
                 continue;
             }
-            markdown_views[index].set_content(message.text.clone(), theme.clone(), 11.5, cx);
+            markdown_views[index].set_content(
+                message.text.clone(),
+                theme.clone(),
+                11.5,
+                snapshot.streaming,
+                cx,
+            );
         }
         drop(markdown_views_ref_guard);
         let markdown_views = self.ai_markdown_views.borrow();
