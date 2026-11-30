@@ -595,6 +595,48 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
+            .child(
+                div()
+                    .absolute()
+                    .right(px(0.))
+                    .top(px(0.))
+                    .w(px(14.))
+                    .h_full()
+                    .cursor(CursorStyle::Arrow)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            if this.begin_scrollbar_drag(event.position, cx) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if this.scrollbar_drag.is_some() {
+                            this.update_scrollbar_drag(event.position, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.scrollbar_drag.take().is_some() {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.scrollbar_drag.take().is_some() {
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            )
     }
 }
 
