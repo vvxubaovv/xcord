@@ -244,6 +244,9 @@ pub struct Settings {
     pub host_key_policy: HostKeyPolicy,
     pub logging: bool,
     pub log_dir: String,
+    /// Number of days to keep application log files. Defaults to 3.
+    #[serde(default = "default_log_retention_days")]
+    pub log_retention_days: u64,
     /// Folder for received files. Empty uses the platform Downloads folder.
     #[serde(default)]
     pub download_dir: String,
@@ -301,6 +304,7 @@ impl Default for Settings {
             host_key_policy: HostKeyPolicy::AcceptNew,
             logging: false,
             log_dir: String::new(),
+            log_retention_days: default_log_retention_days(),
             download_dir: String::new(),
             download_ask: false,
             download_reveal: true,
@@ -326,6 +330,10 @@ impl Default for Settings {
             ai_system_prompt: default_ai_system_prompt(),
         }
     }
+}
+
+fn default_log_retention_days() -> u64 {
+    3
 }
 
 fn default_automation_width() -> f32 {

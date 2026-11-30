@@ -247,6 +247,7 @@ struct SettingsForm {
     copy_on_select: bool,
     compose_bar: bool,
     logging: bool,
+    log_retention_days: u64,
     highlight: bool,
     strict_host_keys: bool,
     download_dir: Entity<TextInput>,
@@ -376,6 +377,7 @@ pub struct XcordApp {
     login_runs: RefCell<HashMap<TerminalId, LoginRun>>,
     login_started: RefCell<HashSet<TerminalId>>,
     resize: Option<ResizeState>,
+    last_terminal_dims: Cell<Option<(TerminalId, u16, u16)>>,
 
     automation: Automation,
     automation_open: bool,
@@ -643,6 +645,7 @@ impl XcordApp {
             login_runs: RefCell::new(HashMap::new()),
             login_started: RefCell::new(HashSet::new()),
             resize: None,
+            last_terminal_dims: Cell::new(None),
             automation,
             automation_open: false,
             automation_scripts: Vec::new(),
@@ -977,6 +980,27 @@ impl XcordApp {
             .filter(|id| self.tabs.iter().any(|tab| tab.id == *id));
         if self.active.is_none() {
             self.active = self.tabs.first().map(|tab| tab.id);
+        }
+        if let Some(id) = self.active {
+            let (cols, rows) = self.terminal.read(cx).grid_size();
+            if cols > 0 && rows > 0 {
+                let current = (id, cols, rows);
+                if self.last_terminal_dims.replace(Some(current)) != Some(current) {
+                    let workspace = self.workspace.clone();
+                    // The first window_change happens from the terminal paint.
+                    // Send a second one after the drag settles so full-screen
+                    // programs such as less reprocess SIGWINCH at the final size.
+                    cx.spawn(async move |_, _| {
+                        Timer::after(Duration::from_millis(140)).await;
+                        workspace.resize(id, cols, rows);
+                    })
+                    .detach();
+                }
+            } else {
+                self.last_terminal_dims.set(None);
+            }
+        } else {
+            self.last_terminal_dims.set(None);
         }
         // Keep the copilot context pinned to the tab the UI currently shows,
         // except while a response is streaming: opening another connection
@@ -2525,6 +2549,7 @@ impl XcordApp {
             copy_on_select: self.settings.copy_on_select,
             compose_bar: self.settings.compose_bar,
             logging: self.settings.logging,
+            log_retention_days: self.settings.log_retention_days.max(1),
             highlight: self.settings.highlight,
             strict_host_keys: self.settings.host_key_policy == HostKeyPolicy::Strict,
             download_dir,
@@ -2602,6 +2627,7 @@ impl XcordApp {
         settings.copy_on_select = form.copy_on_select;
         settings.compose_bar = form.compose_bar;
         settings.logging = form.logging;
+        settings.log_retention_days = form.log_retention_days.clamp(1, 365);
         settings.highlight = form.highlight;
         settings.download_dir = form.download_dir.read(cx).value().trim().to_string();
         settings.download_ask = form.download_ask;
@@ -2948,7 +2974,13 @@ impl XcordApp {
             if message.role != "AI" || message.role.starts_with("Tool") {
                 continue;
             }
-            markdown_views[index].set_content(message.text.clone(), theme.clone(), 11.5, cx);
+            markdown_views[index].set_content(
+                message.text.clone(),
+                theme.clone(),
+                11.5,
+                snapshot.streaming,
+                cx,
+            );
         }
         drop(markdown_views_ref_guard);
         let markdown_views = self.ai_markdown_views.borrow();
@@ -11864,6 +11896,62 @@ impl XcordApp {
                                     cx.notify();
                                 }),
                             ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgbc(theme.foreground))
+                                    .child(self.tr("Log retention (days)")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgbc(theme.muted))
+                                    .child(self.tr("Daily and 5 MB rotation; older files are deleted.")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(small_button("−", theme).on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(form) = &mut this.settings_form {
+                                        form.log_retention_days =
+                                            form.log_retention_days.saturating_sub(1).max(1);
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .w(px(38.))
+                                    .text_size(px(12.))
+                                    .text_color(rgbc(theme.foreground))
+                                    .child(format!("{}", form.log_retention_days)),
+                            )
+                            .child(small_button("+", theme).on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(form) = &mut this.settings_form {
+                                        form.log_retention_days =
+                                            (form.log_retention_days + 1).min(365);
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .child(
