@@ -8,7 +8,8 @@ use crate::{
     FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, InputHandler, IsZero,
     KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
     LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
-    MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, PromptButton, PromptLevel, Quad,
     Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
     SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
@@ -468,7 +469,7 @@ pub(crate) struct CursorStyleRequest {
     pub(crate) style: CursorStyle,
 }
 
-#[derive(Default, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub(crate) struct HitTest {
     pub(crate) ids: SmallVec<[HitboxId; 8]>,
     pub(crate) hover_hitbox_count: usize,
@@ -853,6 +854,8 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    mouse_down_hitbox_ids: Vec<HitboxId>,
+    mouse_down_position: Point<Pixels>,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -1236,6 +1239,8 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            mouse_down_hitbox_ids: Vec::new(),
+            mouse_down_position: Point::default(),
             modifiers,
             capslock,
             scale_factor,
@@ -3677,9 +3682,29 @@ impl Window {
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         let hit_test = self.rendered_frame.hit_test(self.mouse_position());
         if hit_test != self.mouse_hit_test {
-            self.mouse_hit_test = hit_test;
+            self.mouse_hit_test = hit_test.clone();
             self.reset_cursor_style(cx);
         }
+        let is_mouse_down = event.is::<MouseDownEvent>();
+        let is_mouse_up = event.is::<MouseUpEvent>();
+        if is_mouse_down {
+            self.mouse_down_hitbox_ids = hit_test.ids.to_vec();
+            self.mouse_down_position = self.mouse_position;
+        }
+        // A button click must start and end on the same target. Without this,
+        // releasing a press that started elsewhere over a button would run its
+        // on_mouse_up handler. Capture handlers still run for drag/resize
+        // cleanup; only the bubbling click handlers are suppressed.
+        let allow_bubble = !is_mouse_up
+            || hit_test
+                .ids
+                .first()
+                .is_some_and(|id| self.mouse_down_hitbox_ids.contains(id))
+            || {
+                let dx = f32::from(self.mouse_position.x - self.mouse_down_position.x);
+                let dy = f32::from(self.mouse_position.y - self.mouse_down_position.y);
+                dx * dx + dy * dy <= 36.0
+            };
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -3701,7 +3726,7 @@ impl Window {
         }
 
         // Bubble phase, where most normal handlers do their work.
-        if cx.propagate_event {
+        if cx.propagate_event && allow_bubble {
             for listener in mouse_listeners.iter_mut().rev() {
                 let listener = listener.as_mut().unwrap();
                 listener(event, DispatchPhase::Bubble, self, cx);
@@ -3712,6 +3737,9 @@ impl Window {
         }
 
         self.rendered_frame.mouse_listeners = mouse_listeners;
+        if is_mouse_up {
+            self.mouse_down_hitbox_ids.clear();
+        }
 
         if cx.has_active_drag() {
             if event.is::<MouseMoveEvent>() {
