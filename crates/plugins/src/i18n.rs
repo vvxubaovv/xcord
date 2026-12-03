@@ -166,6 +166,23 @@ const APP_ZH: &[(&str, &str)] = &[
     ("New chat", "新对话"),
     ("History", "历史"),
     ("Stop", "停止"),
+    ("Command history", "命令历史"),
+    ("All terminals", "全部终端"),
+    ("Command history limit", "命令历史最大条数"),
+    ("Uses", "使用次数"),
+    ("Last used", "最近使用"),
+    (
+        "Maximum saved commands per terminal.",
+        "每个终端最多保存的命令条数。",
+    ),
+    ("Search command history", "搜索命令历史"),
+    ("No matching commands.", "没有匹配的命令。"),
+    (
+        "Submitted commands will appear here.",
+        "提交过的命令会显示在这里。",
+    ),
+    ("Open a terminal first.", "请先打开一个终端。"),
+    ("Clear", "清空"),
     ("Log retention (days)", "日志保存天数"),
     (
         "Daily and 5 MB rotation; older files are deleted.",

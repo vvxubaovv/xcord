@@ -22,9 +22,9 @@ use gpui::{
 use tokio::sync::broadcast::error::RecvError;
 use xcord_cordis::{Context as PluginContext, Kernel, PluginInfo, PluginState};
 use xcord_plugin_api::{
-    services, Ai, AiMessageView, AiSnapshot, Automation, AutomationEvent, Command, Commands,
-    ConnectionTest, Ftp, FtpEntry, FtpEvent, FtpSnapshot, Highlights, I18n, McpStatus, NoticeLevel,
-    OpenRequest, RunStatus, Runtime, ScriptDiagnostic, ScriptInfo, ScriptLogLevel,
+    services, Ai, AiMessageView, AiSnapshot, Automation, AutomationEvent, Command, CommandHistory,
+    Commands, ConnectionTest, Ftp, FtpEntry, FtpEvent, FtpSnapshot, Highlights, I18n, McpStatus,
+    NoticeLevel, OpenRequest, RunStatus, Runtime, ScriptDiagnostic, ScriptInfo, ScriptLogLevel,
     ScriptRunSnapshot, Sessions, TabInfo, TabStatus, TerminalId, Theme, Themes, Ui, UiCommand,
     UiHost, Workspace, WorkspaceEvent,
 };
@@ -248,6 +248,9 @@ struct SettingsForm {
     compose_bar: bool,
     logging: bool,
     log_retention_days: u64,
+    command_history_limit: usize,
+    log_retention_input: Entity<TextInput>,
+    command_history_limit_input: Entity<TextInput>,
     highlight: bool,
     strict_host_keys: bool,
     download_dir: Entity<TextInput>,
@@ -303,6 +306,26 @@ impl UiHost for UiHostImpl {
     }
 }
 
+struct HistoryTooltip {
+    text: String,
+    theme: Theme,
+}
+
+impl Render for HistoryTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgbc(self.theme.panel))
+            .border_1()
+            .border_color(rgbc(self.theme.border))
+            .text_size(px(10.))
+            .text_color(rgbc(self.theme.foreground))
+            .child(self.text.clone())
+    }
+}
+
 pub struct XcordApp {
     kernel: Kernel,
     ctx: PluginContext,
@@ -316,10 +339,12 @@ pub struct XcordApp {
     ai: Ai,
     ftp: Ftp,
     mcp: McpStatus,
+    command_history: CommandHistory,
 
     ui_rx: Receiver<UiCommand>,
     terminal: Entity<TerminalView>,
     search: Entity<TextInput>,
+    history_search: Entity<TextInput>,
     compose: Entity<TextInput>,
     ai_input: Entity<ScriptEditor>,
     ai_input_history: RefCell<Vec<String>>,
@@ -436,6 +461,9 @@ pub struct XcordApp {
     palette: Option<PaletteState>,
     plugins_panel: bool,
     ai_open: bool,
+    history_open: bool,
+    history_filter: Option<String>,
+    history_filter_open: bool,
     ai_history_open: bool,
     ai_active_seen: Cell<Option<TerminalId>>,
     plugin_infos: Vec<PluginInfo>,
@@ -508,6 +536,10 @@ impl XcordApp {
             .require::<McpStatus>(services::MCP_STATUS)
             .expect("mcp plugin did not start"))
         .clone();
+        let command_history = (*ctx
+            .require::<CommandHistory>(services::COMMAND_HISTORY)
+            .expect("command-history plugin did not start"))
+        .clone();
         let i18n = (*ctx
             .require::<I18n>(services::I18N)
             .expect("localization plugin did not start"))
@@ -517,6 +549,8 @@ impl XcordApp {
         let theme = themes.active();
         let window_title = i18n.t("app", "Xcord — plugin-first SSH");
         let search = Self::make_input(&theme, &i18n.t("app", "Search sessions"), false, cx);
+        let history_search =
+            Self::make_input(&theme, &i18n.t("app", "Search command history"), false, cx);
         let compose = Self::make_input(
             &theme,
             &i18n.t("app", "Send a command to the active session…"),
@@ -588,9 +622,11 @@ impl XcordApp {
             ai,
             ftp,
             mcp,
+            command_history,
             ui_rx,
             terminal,
             search,
+            history_search,
             compose,
             ai_input,
             ai_input_history: RefCell::new(Vec::new()),
@@ -702,6 +738,9 @@ impl XcordApp {
             palette: None,
             plugins_panel: false,
             ai_open: false,
+            history_open: true,
+            history_filter: None,
+            history_filter_open: false,
             ai_history_open: false,
             ai_active_seen: Cell::new(None),
             plugin_infos: Vec::new(),
@@ -714,6 +753,8 @@ impl XcordApp {
             pending_focus: Some(PendingFocus::Terminal),
         };
         cx.observe(&app.ai_input, |_, _, cx| cx.notify()).detach();
+        cx.observe(&app.history_search, |_, _, cx| cx.notify())
+            .detach();
         window.on_window_should_close(cx, |_, cx| {
             cx.quit();
             true
@@ -1275,6 +1316,25 @@ impl XcordApp {
             }
             WorkspaceEvent::CommandSubmitted(id) => {
                 self.on_base64_command_submitted(id, cx);
+                let profile = self
+                    .workspace
+                    .tabs()
+                    .into_iter()
+                    .find(|tab| tab.id == id)
+                    .map(|tab| {
+                        let name = if tab.profile_name.trim().is_empty() {
+                            tab.title.clone()
+                        } else {
+                            tab.profile_name.clone()
+                        };
+                        (tab.profile_id.clone(), name)
+                    })
+                    .unwrap_or_default();
+                for command in self.workspace.take_submitted_commands(id) {
+                    self.command_history
+                        .record(&command, &profile.0, &profile.1);
+                }
+                cx.notify();
             }
             WorkspaceEvent::FileSaved { path, .. } => {
                 if self.settings.download_ask {
@@ -1354,6 +1414,10 @@ impl XcordApp {
             UiCommand::OpenAiSettings => self.open_ai_config(cx),
             UiCommand::ToggleFtp => self.toggle_ftp(cx),
             UiCommand::ToggleAutomation => self.toggle_automation(cx),
+            UiCommand::ToggleCommandHistory => {
+                self.history_open = !self.history_open;
+                cx.notify();
+            }
         }
         cx.notify();
     }
@@ -2541,6 +2605,14 @@ impl XcordApp {
         download_dir.update(cx, |input, cx| {
             input.set_value(self.settings.download_dir.clone(), cx)
         });
+        let log_retention_input = Self::make_input(&self.theme, "3", false, cx);
+        log_retention_input.update(cx, |input, cx| {
+            input.set_value(self.settings.log_retention_days.max(1).to_string(), cx)
+        });
+        let command_history_limit_input = Self::make_input(&self.theme, "200", false, cx);
+        command_history_limit_input.update(cx, |input, cx| {
+            input.set_value(self.settings.command_history_limit.max(1).to_string(), cx)
+        });
         self.settings_form = Some(SettingsForm {
             theme_id,
             language: self.settings.language.clone(),
@@ -2550,6 +2622,9 @@ impl XcordApp {
             compose_bar: self.settings.compose_bar,
             logging: self.settings.logging,
             log_retention_days: self.settings.log_retention_days.max(1),
+            command_history_limit: self.settings.command_history_limit.max(1),
+            log_retention_input,
+            command_history_limit_input,
             highlight: self.settings.highlight,
             strict_host_keys: self.settings.host_key_policy == HostKeyPolicy::Strict,
             download_dir,
@@ -2627,7 +2702,22 @@ impl XcordApp {
         settings.copy_on_select = form.copy_on_select;
         settings.compose_bar = form.compose_bar;
         settings.logging = form.logging;
-        settings.log_retention_days = form.log_retention_days.clamp(1, 365);
+        settings.log_retention_days = form
+            .log_retention_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(form.log_retention_days)
+            .clamp(1, 365);
+        settings.command_history_limit = form
+            .command_history_limit_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(form.command_history_limit)
+            .clamp(1, 100_000);
         settings.highlight = form.highlight;
         settings.download_dir = form.download_dir.read(cx).value().trim().to_string();
         settings.download_ask = form.download_ask;
@@ -4847,6 +4937,384 @@ impl XcordApp {
                     .child(self.render_quick_access(cx)),
             )
             .child(list)
+            .child(self.render_command_history(cx))
+    }
+
+    fn render_command_history(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme();
+        let mut section = div()
+            .border_t_1()
+            .border_color(rgbc(theme.border))
+            .bg(rgbc(theme.panel))
+            .flex()
+            .flex_col()
+            .flex_shrink_0();
+        section = section.child(
+            div()
+                .id("command-history-header")
+                .h(px(30.))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.history_open = !this.history_open;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgbc(theme.foreground))
+                        .child(format!(
+                            "{} {}",
+                            if self.history_open { "▾" } else { "▸" },
+                            self.tr("Command history")
+                        )),
+                )
+                .child(
+                    div()
+                        .id("command-history-clear")
+                        .px_1()
+                        .text_size(px(9.5))
+                        .text_color(rgbc(theme.muted))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgbc(theme.danger)))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.command_history.clear();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .child(self.tr("Clear")),
+                ),
+        );
+        if !self.history_open {
+            return section;
+        }
+        let all_entries = self.command_history.snapshot();
+        // The selector lists the user's actual saved session configurations,
+        // not only profiles that happen to have history yet.
+        let mut profiles = self
+            .sessions
+            .list()
+            .into_iter()
+            .map(|profile| {
+                let name = if profile.name.trim().is_empty() {
+                    profile.id.clone()
+                } else {
+                    profile.name.clone()
+                };
+                (profile.id, name)
+            })
+            .collect::<Vec<_>>();
+        profiles.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        let active_filter = self
+            .history_filter
+            .clone()
+            .filter(|id| profiles.iter().any(|(profile_id, _)| profile_id == id));
+        let filter_label = active_filter
+            .as_ref()
+            .and_then(|id| profiles.iter().find(|(profile_id, _)| profile_id == id))
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| self.tr("All terminals"));
+        section = section.child(
+            div()
+                .id("command-history-filter")
+                .mx_2()
+                .mt_1()
+                .h(px(24.))
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgbc(theme.border))
+                .bg(rgbc(theme.panel_alt))
+                .cursor_pointer()
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.history_filter_open = !this.history_filter_open;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(rgbc(theme.muted))
+                        .child(filter_label),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(rgbc(theme.muted))
+                        .child(if self.history_filter_open {
+                            "▴"
+                        } else {
+                            "▾"
+                        }),
+                ),
+        );
+        if self.history_filter_open {
+            let mut options = div()
+                .id("command-history-filter-options")
+                .mx_2()
+                .mt_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgbc(theme.border))
+                .bg(rgbc(theme.panel_alt))
+                .flex()
+                .flex_col()
+                .py_1();
+            options = options.child(
+                div()
+                    .id("command-history-filter-all")
+                    .px_2()
+                    .py_1()
+                    .text_size(px(9.5))
+                    .when(active_filter.is_none(), |row| {
+                        row.bg(rgba(theme.accent, 0.16))
+                    })
+                    .cursor_pointer()
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.history_filter = None;
+                            this.history_filter_open = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child(self.tr("All terminals")),
+            );
+            for (profile_id, name) in &profiles {
+                let selected = active_filter.as_deref() == Some(profile_id.as_str());
+                let select_id = profile_id.clone();
+                options = options.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "command-history-filter-{}",
+                            profile_id
+                        )))
+                        .px_2()
+                        .py_1()
+                        .text_size(px(9.5))
+                        .when(selected, |row| row.bg(rgba(theme.accent, 0.16)))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(theme.accent, 0.1)))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.history_filter = Some(select_id.clone());
+                                this.history_filter_open = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(name.clone()),
+                );
+            }
+            section = section.child(options);
+        }
+        section = section.child(
+            div()
+                .mx_2()
+                .mt_1()
+                .h(px(24.))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded_sm()
+                .bg(rgbc(theme.background))
+                .border_1()
+                .border_color(rgbc(theme.border))
+                .child(self.history_search.clone()),
+        );
+        let query = self.history_search.read(cx).value().trim().to_lowercase();
+        let entries = all_entries
+            .into_iter()
+            .filter(|entry| {
+                active_filter
+                    .as_ref()
+                    .is_none_or(|id| id == &entry.profile_id)
+                    && (query.is_empty() || entry.command.to_lowercase().contains(&query))
+            })
+            .collect::<Vec<_>>();
+        let mut list = div()
+            .id("command-history-list")
+            .max_h(px(130.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py_1();
+        if entries.is_empty() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(9.5))
+                    .text_color(rgbc(theme.muted))
+                    .child(if query.is_empty() {
+                        self.tr("Submitted commands will appear here.")
+                    } else {
+                        self.tr("No matching commands.")
+                    }),
+            );
+        }
+        for entry in entries {
+            let command = entry.command.clone();
+            let execute_command = command.clone();
+            let remove_id = entry.id;
+            let pin_id = entry.id;
+            let pinned = entry.pinned;
+            let uses = entry.uses.max(1);
+            let active = self.active.is_some();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("command-history-{}", entry.id)))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .when(pinned, |row| row.bg(rgba(theme.accent, 0.08)))
+                    .when(active, |row| row.cursor_pointer())
+                    .hover(|style| style.bg(rgba(theme.accent, 0.1)))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.insert_history_command(command.clone(), false, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .font_family("Consolas")
+                            .text_size(px(10.))
+                            .text_color(rgbc(theme.foreground))
+                            .child(entry.command.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("command-meta-{}", entry.id)))
+                            .px_1()
+                            .text_size(px(9.))
+                            .text_color(rgbc(theme.muted))
+                            .tooltip({
+                                let text = format!(
+                                    "{}: {}\n{}: {}",
+                                    self.tr("Uses"),
+                                    uses,
+                                    self.tr("Last used"),
+                                    chrono::DateTime::from_timestamp_millis(entry.last_used)
+                                        .map(|time| time
+                                            .with_timezone(&chrono::Local)
+                                            .format("%Y-%m-%d %H:%M:%S")
+                                            .to_string())
+                                        .unwrap_or_else(|| "-".to_string())
+                                );
+                                let tooltip_theme = theme.clone();
+                                move |_, cx| {
+                                    cx.new(|_| HistoryTooltip {
+                                        text: text.clone(),
+                                        theme: tooltip_theme.clone(),
+                                    })
+                                    .into()
+                                }
+                            })
+                            .child(format!("{}×", uses)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("command-pin-{}", entry.id)))
+                            .px_1()
+                            .text_size(px(10.))
+                            .text_color(if pinned {
+                                rgbc(theme.accent)
+                            } else {
+                                rgbc(theme.muted)
+                            })
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgbc(theme.accent)))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.command_history.toggle_pin(pin_id);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if pinned { "★" } else { "☆" }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("command-run-{}", entry.id)))
+                            .px_2()
+                            .py(px(1.))
+                            .rounded_sm()
+                            .text_size(px(9.5))
+                            .text_color(rgbc(theme.success))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(theme.accent, 0.18)))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.insert_history_command(execute_command.clone(), true, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("▶"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("command-remove-{}", entry.id)))
+                            .px_1()
+                            .text_size(px(10.))
+                            .text_color(rgbc(theme.muted))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgbc(theme.danger)))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.command_history.remove(remove_id);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            );
+        }
+        section.child(list)
+    }
+
+    fn insert_history_command(&mut self, command: String, execute: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.active else {
+            self.set_notice(NoticeLevel::Info, self.tr("Open a terminal first."));
+            cx.notify();
+            return;
+        };
+        if command.is_empty() {
+            return;
+        }
+        self.workspace.write(id, command.as_bytes());
+        if execute {
+            self.workspace.write(id, b"\r");
+        }
+        self.pending_focus = Some(PendingFocus::Terminal);
+        self.terminal.update(cx, |_, cx| cx.notify());
+        cx.notify();
     }
 
     fn render_session_row(&self, profile: SessionProfile, cx: &mut Context<Self>) -> Div {
@@ -11911,6 +12379,42 @@ impl XcordApp {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgbc(theme.foreground))
+                                    .child(self.tr("Command history limit")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(rgbc(theme.muted))
+                                    .child(self.tr("Maximum saved commands per terminal.")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(86.))
+                            .h(px(26.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .rounded_sm()
+                            .bg(rgbc(theme.background))
+                            .border_1()
+                            .border_color(rgbc(theme.border))
+                            .child(form.command_history_limit_input.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgbc(theme.foreground))
                                     .child(self.tr("Log retention (days)")),
                             )
                             .child(
@@ -11922,36 +12426,16 @@ impl XcordApp {
                     )
                     .child(
                         div()
+                            .w(px(86.))
+                            .h(px(26.))
+                            .px_2()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(small_button("−", theme).on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(form) = &mut this.settings_form {
-                                        form.log_retention_days =
-                                            form.log_retention_days.saturating_sub(1).max(1);
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .w(px(38.))
-                                    .text_size(px(12.))
-                                    .text_color(rgbc(theme.foreground))
-                                    .child(format!("{}", form.log_retention_days)),
-                            )
-                            .child(small_button("+", theme).on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(form) = &mut this.settings_form {
-                                        form.log_retention_days =
-                                            (form.log_retention_days + 1).min(365);
-                                    }
-                                    cx.notify();
-                                }),
-                            )),
+                            .rounded_sm()
+                            .bg(rgbc(theme.background))
+                            .border_1()
+                            .border_color(rgbc(theme.border))
+                            .child(form.log_retention_input.clone()),
                     ),
             )
             .child(

@@ -139,6 +139,8 @@ pub trait WorkspaceService {
     fn test_connection(&self, request: OpenRequest) -> Result<u64, String>;
 
     fn write(&self, id: TerminalId, data: &[u8]);
+    /// Commands submitted since the last call, oldest first.
+    fn take_submitted_commands(&self, id: TerminalId) -> Vec<String>;
     fn resize(&self, id: TerminalId, cols: u16, rows: u16);
 
     /// Begin buffering raw terminal output for a one-shot capture. The buffer

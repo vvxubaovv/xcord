@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -191,6 +191,8 @@ struct TabState {
     server: Option<String>,
     last_title: String,
     zmodem: Option<crate::zmodem::Session>,
+    command_buffer: Vec<char>,
+    submitted_commands: Vec<String>,
 }
 
 /// The concrete workspace state. Public so the crate's test modules can use it,
@@ -264,8 +266,12 @@ impl WorkspaceState {
                 if path.trim().is_empty() {
                     return Err("Choose a private key file for this session.".into());
                 }
+                let key_path = expand_key_path(path);
+                if !Path::new(&key_path).is_file() {
+                    return Err(format!("Private key file not found: {key_path}"));
+                }
                 AuthRequest::PublicKey {
-                    path: PathBuf::from(path),
+                    path: PathBuf::from(key_path),
                     passphrase: credential.map(str::to_string),
                 }
             }
@@ -375,6 +381,8 @@ impl WorkspaceState {
                 server: None,
                 last_title: title,
                 zmodem: None,
+                command_buffer: Vec::new(),
+                submitted_commands: Vec::new(),
             });
         }
         self.active.set(Some(id));
@@ -769,6 +777,97 @@ fn feed_notice(terminal: &mut Terminal, message: &str, error: bool) {
     terminal.feed(text.as_bytes());
 }
 
+fn track_command_input(tab: &mut TabState, data: &[u8]) {
+    // Full-screen programs (less/vim) use Enter for their own UI. Never
+    // record those keystrokes as shell commands. Only inspect the screen mode
+    // when this write actually submits, not for every typed character.
+    let submits = data.iter().any(|byte| *byte == b'\r' || *byte == b'\n');
+    if submits && tab.terminal.snapshot(0).modes.alt_screen {
+        tab.command_buffer.clear();
+        return;
+    }
+    let text = String::from_utf8_lossy(data);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{1b}' => {
+                // Drop a CSI/OSC sequence, including bracketed-paste markers.
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) && !next.is_ascii_digit() {
+                            break;
+                        }
+                    }
+                } else if chars.peek() == Some(&']') {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                    }
+                }
+            }
+            '\r' | '\n' => {
+                let command = tab.command_buffer.iter().collect::<String>();
+                let command = command.trim().to_string();
+                if !command.is_empty() {
+                    tab.submitted_commands.push(command);
+                }
+                tab.command_buffer.clear();
+            }
+            '\u{7f}' | '\u{8}' => {
+                tab.command_buffer.pop();
+            }
+            '\u{3}' | '\u{15}' => tab.command_buffer.clear(),
+            '\u{17}' => {
+                while tab
+                    .command_buffer
+                    .last()
+                    .is_some_and(|ch| ch.is_whitespace())
+                {
+                    tab.command_buffer.pop();
+                }
+                while tab
+                    .command_buffer
+                    .last()
+                    .is_some_and(|ch| !ch.is_whitespace())
+                {
+                    tab.command_buffer.pop();
+                }
+            }
+            ch if !ch.is_control() => tab.command_buffer.push(ch),
+            _ => {}
+        }
+    }
+}
+
+fn expand_key_path(input: &str) -> String {
+    let mut value = input.trim().to_string();
+    if value == "~" || value.starts_with("~/") || value.starts_with("~\\") {
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_default();
+        if !home.is_empty() {
+            value = format!("{home}{}", &value[1..]);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        value = value.replace("${HOME}", &home).replace("$HOME", &home);
+    }
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        value = value.replace("%USERPROFILE%", &home);
+    }
+    let path = PathBuf::from(value);
+    if path.is_relative() {
+        std::env::current_dir()
+            .map(|dir| dir.join(&path).to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 impl WorkspaceService for WorkspaceState {
     fn tabs(&self) -> Vec<TabInfo> {
         self.tabs_info()
@@ -863,24 +962,35 @@ impl WorkspaceService for WorkspaceState {
                 capture.started = true;
             }
         }
+        let mut wrote = false;
         {
-            let tabs = self.tabs.borrow();
-            if let Some(tab) = tabs.iter().find(|tab| tab.id == id) {
+            let mut tabs = self.tabs.borrow_mut();
+            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
                 if tab.zmodem.is_some() {
                     return;
                 }
+                track_command_input(tab, data);
                 if let Some(transport) = &tab.transport {
                     if let Err(error) = transport.write(data) {
                         drop(tabs);
                         self.fail(id, &error);
                         return;
                     }
+                    wrote = true;
                 }
             }
         }
-        if submits {
+        if submits && wrote {
             self.emit(WorkspaceEvent::CommandSubmitted(id));
         }
+    }
+
+    fn take_submitted_commands(&self, id: TerminalId) -> Vec<String> {
+        let mut tabs = self.tabs.borrow_mut();
+        tabs.iter_mut()
+            .find(|tab| tab.id == id)
+            .map(|tab| std::mem::take(&mut tab.submitted_commands))
+            .unwrap_or_default()
     }
 
     fn begin_output_capture(&self, id: TerminalId) {

@@ -13,6 +13,7 @@ mod automation;
 mod commands_plugin;
 mod ftp;
 mod highlights;
+mod history;
 mod i18n;
 mod logging;
 mod mcp;
@@ -50,4 +51,5 @@ pub fn install(ctx: &Context) {
     ctx.plugin(ai::AiPlugin);
     ctx.plugin(ftp::FtpPlugin);
     ctx.plugin(automation::AutomationPlugin);
+    ctx.plugin(history::CommandHistoryPlugin);
 }

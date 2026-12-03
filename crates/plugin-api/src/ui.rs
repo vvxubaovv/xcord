@@ -21,6 +21,7 @@ pub enum UiCommand {
     OpenAiSettings,
     ToggleFtp,
     ToggleAutomation,
+    ToggleCommandHistory,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

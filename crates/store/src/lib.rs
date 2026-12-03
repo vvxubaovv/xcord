@@ -247,6 +247,9 @@ pub struct Settings {
     /// Number of days to keep application log files. Defaults to 3.
     #[serde(default = "default_log_retention_days")]
     pub log_retention_days: u64,
+    /// Maximum saved command-history entries per session profile.
+    #[serde(default = "default_command_history_limit")]
+    pub command_history_limit: usize,
     /// Folder for received files. Empty uses the platform Downloads folder.
     #[serde(default)]
     pub download_dir: String,
@@ -305,6 +308,7 @@ impl Default for Settings {
             logging: false,
             log_dir: String::new(),
             log_retention_days: default_log_retention_days(),
+            command_history_limit: default_command_history_limit(),
             download_dir: String::new(),
             download_ask: false,
             download_reveal: true,
@@ -334,6 +338,10 @@ impl Default for Settings {
 
 fn default_log_retention_days() -> u64 {
     3
+}
+
+fn default_command_history_limit() -> usize {
+    200
 }
 
 fn default_automation_width() -> f32 {

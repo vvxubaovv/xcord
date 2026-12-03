@@ -25,6 +25,7 @@ pub mod automation;
 pub mod commands;
 pub mod ftp;
 pub mod highlight;
+pub mod history;
 pub mod i18n;
 pub mod mcp;
 pub mod runtime;
@@ -42,6 +43,7 @@ pub use automation::{
 pub use commands::{Command, CommandRegistry, Commands};
 pub use ftp::{Ftp, FtpEntry, FtpEvent, FtpService, FtpSnapshot};
 pub use highlight::{HighlightService, HighlightSpan, Highlights};
+pub use history::{CommandHistory, CommandHistoryEntry, CommandHistoryService};
 pub use i18n::{I18n, LocaleInfo, LocalizationService};
 pub use mcp::{
     McpResourceRegistry, McpResources, McpServerStatus, McpStatus, McpToolRegistry, McpTools,
@@ -78,4 +80,5 @@ pub mod services {
     pub const AI: &str = "ai";
     pub const FTP: &str = "ftp";
     pub const AUTOMATION: &str = "automation";
+    pub const COMMAND_HISTORY: &str = "command-history";
 }
