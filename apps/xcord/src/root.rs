@@ -130,6 +130,7 @@ enum ResizeKind {
     AutomationLog,
     QuickBar,
     Ai,
+    CommandHistory,
 }
 
 #[derive(Clone, Copy)]
@@ -4937,6 +4938,7 @@ impl XcordApp {
                     .child(self.render_quick_access(cx)),
             )
             .child(list)
+            .child(self.render_resize_handle(ResizeKind::CommandHistory, cx))
             .child(self.render_command_history(cx))
     }
 
@@ -4946,6 +4948,11 @@ impl XcordApp {
             .border_t_1()
             .border_color(rgbc(theme.border))
             .bg(rgbc(theme.panel))
+            .h(px(if self.history_open {
+                self.settings.command_history_height.clamp(120.0, 520.0)
+            } else {
+                30.0
+            }))
             .flex()
             .flex_col()
             .flex_shrink_0();
@@ -5150,7 +5157,8 @@ impl XcordApp {
             .collect::<Vec<_>>();
         let mut list = div()
             .id("command-history-list")
-            .max_h(px(130.))
+            .flex_1()
+            .min_h(px(0.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -5557,6 +5565,7 @@ impl XcordApp {
             ResizeKind::AutomationLog => "resize-automation-log",
             ResizeKind::QuickBar => "resize-quick-bar",
             ResizeKind::Ai => "resize-ai",
+            ResizeKind::CommandHistory => "resize-command-history",
         };
         div()
             .id(id)
@@ -5604,6 +5613,7 @@ impl XcordApp {
             ResizeKind::AutomationLog => self.settings.automation_log_height,
             ResizeKind::QuickBar => self.settings.quick_bar_height,
             ResizeKind::Ai => self.settings.ai_width,
+            ResizeKind::CommandHistory => self.settings.command_history_height,
         };
         self.resize = Some(ResizeState {
             kind,
@@ -5641,6 +5651,10 @@ impl XcordApp {
             ResizeKind::Ai => {
                 self.settings.ai_width =
                     (state.start_value - (x - state.start_x)).clamp(300.0, 760.0);
+            }
+            ResizeKind::CommandHistory => {
+                self.settings.command_history_height =
+                    (state.start_value - (y - state.start_y)).clamp(120.0, 520.0);
             }
         }
         cx.notify();
@@ -9002,11 +9016,15 @@ impl XcordApp {
         self.base64_last_output = None;
         self.base64_settle_generation
             .set(self.base64_settle_generation.get() + 1);
-        self.schedule_base64_settle(id, 900, cx);
+        // Large transfers can exceed 300 MB. Do not finish just because the
+        // remote side paused briefly; wait for a much longer idle window.
+        self.schedule_base64_settle(id, 5_000, cx);
         let generation = self.base64_timeout_generation.get() + 1;
         self.base64_timeout_generation.set(generation);
         cx.spawn(async move |this, cx| {
-            Timer::after(Duration::from_secs(30)).await;
+            // 30 minutes is enough for a ~400 MB encoded payload on a slow
+            // link, while still cleaning up a command that never settles.
+            Timer::after(Duration::from_secs(30 * 60)).await;
             let _ = this.update(cx, |app, cx| {
                 if app.base64_target == Some(id)
                     && app.base64_capturing
