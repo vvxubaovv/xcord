@@ -250,6 +250,9 @@ pub struct Settings {
     /// Maximum saved command-history entries per session profile.
     #[serde(default = "default_command_history_limit")]
     pub command_history_limit: usize,
+    /// Height of the sidebar command-history section.
+    #[serde(default = "default_command_history_height")]
+    pub command_history_height: f32,
     /// Folder for received files. Empty uses the platform Downloads folder.
     #[serde(default)]
     pub download_dir: String,
@@ -309,6 +312,7 @@ impl Default for Settings {
             log_dir: String::new(),
             log_retention_days: default_log_retention_days(),
             command_history_limit: default_command_history_limit(),
+            command_history_height: default_command_history_height(),
             download_dir: String::new(),
             download_ask: false,
             download_reveal: true,
@@ -342,6 +346,10 @@ fn default_log_retention_days() -> u64 {
 
 fn default_command_history_limit() -> usize {
     200
+}
+
+fn default_command_history_height() -> f32 {
+    230.0
 }
 
 fn default_automation_width() -> f32 {
