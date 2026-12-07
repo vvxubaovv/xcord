@@ -9002,11 +9002,15 @@ impl XcordApp {
         self.base64_last_output = None;
         self.base64_settle_generation
             .set(self.base64_settle_generation.get() + 1);
-        self.schedule_base64_settle(id, 900, cx);
+        // Large transfers can exceed 300 MB. Do not finish just because the
+        // remote side paused briefly; wait for a much longer idle window.
+        self.schedule_base64_settle(id, 5_000, cx);
         let generation = self.base64_timeout_generation.get() + 1;
         self.base64_timeout_generation.set(generation);
         cx.spawn(async move |this, cx| {
-            Timer::after(Duration::from_secs(30)).await;
+            // 30 minutes is enough for a ~400 MB encoded payload on a slow
+            // link, while still cleaning up a command that never settles.
+            Timer::after(Duration::from_secs(30 * 60)).await;
             let _ = this.update(cx, |app, cx| {
                 if app.base64_target == Some(id)
                     && app.base64_capturing
