@@ -171,6 +171,7 @@ const APP_ZH: &[(&str, &str)] = &[
     ("Command history limit", "命令历史最大条数"),
     ("Uses", "使用次数"),
     ("Last used", "最近使用"),
+    ("Decoding Base64 file…", "正在解码 Base64 文件…"),
     (
         "Maximum saved commands per terminal.",
         "每个终端最多保存的命令条数。",

@@ -147,7 +147,7 @@ pub trait WorkspaceService {
     /// is cleared when a command is submitted, then collects the next output.
     fn begin_output_capture(&self, id: TerminalId);
     /// Take and clear the captured output (if any).
-    fn take_output_capture(&self, id: TerminalId) -> Option<String>;
+    fn take_output_capture(&self, id: TerminalId) -> Option<Vec<u8>>;
 
     /// Send local files to a remote `rz` that is already waiting.
     fn zmodem_upload(&self, id: TerminalId, paths: Vec<String>) -> Result<(), String>;
