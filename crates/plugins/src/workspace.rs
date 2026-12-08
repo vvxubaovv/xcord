@@ -1003,11 +1003,11 @@ impl WorkspaceService for WorkspaceState {
         );
     }
 
-    fn take_output_capture(&self, id: TerminalId) -> Option<String> {
+    fn take_output_capture(&self, id: TerminalId) -> Option<Vec<u8>> {
         self.output_captures
             .borrow_mut()
             .remove(&id)
-            .map(|capture| String::from_utf8_lossy(&capture.buffer).into_owned())
+            .map(|capture| capture.buffer)
     }
 
     fn zmodem_upload(&self, id: TerminalId, paths: Vec<String>) -> std::result::Result<(), String> {
