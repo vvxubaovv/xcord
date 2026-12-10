@@ -103,6 +103,9 @@ pub enum WorkspaceEvent {
     TestFinished(ConnectionTest),
     /// A command was submitted to a terminal (Enter/newline).
     CommandSubmitted(TerminalId),
+    /// The submitted command has been resolved from the actual shell line,
+    /// including Tab completion and history recall.
+    CommandResolved(TerminalId),
     /// A received file was written to disk.
     FileSaved {
         terminal: TerminalId,

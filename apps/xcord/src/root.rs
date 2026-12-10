@@ -1325,6 +1325,9 @@ impl XcordApp {
             }
             WorkspaceEvent::CommandSubmitted(id) => {
                 self.on_base64_command_submitted(id, cx);
+                cx.notify();
+            }
+            WorkspaceEvent::CommandResolved(id) => {
                 let profile = self
                     .workspace
                     .tabs()

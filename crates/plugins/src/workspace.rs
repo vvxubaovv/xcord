@@ -2,7 +2,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 use xcord_cordis::{Context, Plugin, PluginMeta, Result};
@@ -177,6 +179,16 @@ struct OutputCapture {
     started: bool,
 }
 
+struct PendingCommand {
+    /// Command text as shown by the shell when Enter was pressed.
+    actual: String,
+    /// Raw keystroke buffer, used only as a last-resort fallback.
+    typed: String,
+    prefix: String,
+    last_output: Instant,
+    watchdog: bool,
+}
+
 struct TabState {
     id: TerminalId,
     profile: SessionProfile,
@@ -192,6 +204,8 @@ struct TabState {
     last_title: String,
     zmodem: Option<crate::zmodem::Session>,
     command_buffer: Vec<char>,
+    command_prefix: Option<String>,
+    pending_command: Option<PendingCommand>,
     submitted_commands: Vec<String>,
 }
 
@@ -382,6 +396,8 @@ impl WorkspaceState {
                 last_title: title,
                 zmodem: None,
                 command_buffer: Vec::new(),
+                command_prefix: None,
+                pending_command: None,
                 submitted_commands: Vec::new(),
             });
         }
@@ -564,6 +580,14 @@ impl WorkspaceState {
                 if let Some(capture) = self.output_captures.borrow_mut().get_mut(&id) {
                     if capture.started {
                         capture.buffer.extend_from_slice(&data);
+                    }
+                }
+                {
+                    let mut tabs = self.tabs.borrow_mut();
+                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
+                        if let Some(pending) = tab.pending_command.as_mut() {
+                            pending.last_output = Instant::now();
+                        }
                     }
                 }
                 if let Some((profile_id, profile_name, logging, data)) = raw {
@@ -777,14 +801,147 @@ fn feed_notice(terminal: &mut Terminal, message: &str, error: bool) {
     terminal.feed(text.as_bytes());
 }
 
+impl WorkspaceState {
+    fn start_pending_watchdog(&self, id: TerminalId) {
+        let should_start = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else {
+                return;
+            };
+            let Some(pending) = tab.pending_command.as_mut() else {
+                return;
+            };
+            if pending.watchdog {
+                false
+            } else {
+                pending.watchdog = true;
+                true
+            }
+        };
+        if !should_start {
+            return;
+        }
+        let office = self.runtime.office.clone();
+        let alive = Arc::new(AtomicBool::new(true));
+        self.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if !alive.load(Ordering::Relaxed) {
+                    break;
+                }
+                let flag = alive.clone();
+                let posted = office.post(move |ctx| {
+                    if let Some(state) = ctx.service::<Rc<WorkspaceState>>(INTERNAL) {
+                        state.check_pending_command(id, &flag);
+                    }
+                });
+                if !posted {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn check_pending_command(&self, id: TerminalId, alive: &AtomicBool) {
+        let mut tabs = self.tabs.borrow_mut();
+        let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else {
+            alive.store(false, Ordering::Relaxed);
+            return;
+        };
+        let Some((actual, typed, last_output)) = tab.pending_command.as_ref().map(|pending| {
+            (
+                pending.actual.clone(),
+                pending.typed.clone(),
+                pending.last_output,
+            )
+        }) else {
+            alive.store(false, Ordering::Relaxed);
+            return;
+        };
+        if last_output.elapsed() < Duration::from_millis(220) {
+            return;
+        }
+        if tab.terminal.snapshot(0).modes.alt_screen {
+            return;
+        }
+        let mut command = resolve_pending_command(tab);
+        if command.is_none() && last_output.elapsed() >= Duration::from_secs(2) {
+            // If the screen cannot be matched (unusual prompt or wrapped
+            // line), fall back to the literal input after a short grace.
+            let fallback = if actual.trim().is_empty() {
+                typed.trim().to_string()
+            } else {
+                actual.trim().to_string()
+            };
+            tab.pending_command = None;
+            if !fallback.is_empty() {
+                command = Some(fallback);
+            }
+        }
+        if let Some(command) = command {
+            tab.submitted_commands.push(command);
+            drop(tabs);
+            self.emit(WorkspaceEvent::CommandResolved(id));
+        }
+    }
+}
+
+fn resolve_pending_command(tab: &mut TabState) -> Option<String> {
+    let pending = tab.pending_command.as_ref()?;
+    let snapshot = tab.terminal.snapshot(0);
+    if snapshot.modes.alt_screen {
+        return None;
+    }
+    let mut resolved = None;
+    for line in snapshot.lines.iter().rev() {
+        let text = line.text.trim_end();
+        let Some(rest) = text.strip_prefix(&pending.prefix) else {
+            continue;
+        };
+        let candidate = rest.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        // The screen line can be an extension of the command captured at
+        // Enter (Tab completion / history recall), or exactly that command.
+        // Compare against the captured actual command, not the raw keystroke
+        // buffer: a completion can insert text before later typed characters.
+        if candidate == pending.actual
+            || candidate.starts_with(&pending.actual)
+            || pending.actual.starts_with(candidate)
+        {
+            resolved = Some(candidate.to_string());
+            break;
+        }
+    }
+    // If the post-output screen no longer contains the command line (large
+    // output can scroll it away), the command captured at Enter is still the
+    // authoritative shell command.
+    let resolved =
+        resolved.or_else(|| (!pending.actual.is_empty()).then(|| pending.actual.clone()));
+    if resolved.is_some() {
+        tab.pending_command = None;
+    }
+    resolved
+}
+
 fn track_command_input(tab: &mut TabState, data: &[u8]) {
-    // Full-screen programs (less/vim) use Enter for their own UI. Never
-    // record those keystrokes as shell commands. Only inspect the screen mode
-    // when this write actually submits, not for every typed character.
-    let submits = data.iter().any(|byte| *byte == b'\r' || *byte == b'\n');
-    if submits && tab.terminal.snapshot(0).modes.alt_screen {
+    let snapshot = tab.terminal.snapshot(0);
+    // Full-screen programs (less/vim) consume keys such as j/k themselves.
+    // Never let those keys leak into the shell command buffer.
+    if snapshot.modes.alt_screen {
         tab.command_buffer.clear();
+        tab.command_prefix = None;
         return;
+    }
+    if !data.is_empty() && tab.command_prefix.is_none() {
+        if let Some((row, col)) = snapshot.cursor {
+            let line = snapshot.line_text(row);
+            let prefix = line.chars().take(col).collect::<String>();
+            if !prefix.is_empty() {
+                tab.command_prefix = Some(prefix);
+            }
+        }
     }
     let text = String::from_utf8_lossy(data);
     let mut chars = text.chars().peekable();
@@ -809,17 +966,36 @@ fn track_command_input(tab: &mut TabState, data: &[u8]) {
                 }
             }
             '\r' | '\n' => {
-                let command = tab.command_buffer.iter().collect::<String>();
-                let command = command.trim().to_string();
+                let typed = tab.command_buffer.iter().collect::<String>();
+                let typed = typed.trim().to_string();
+                let screen = screen_command(tab);
+                let command = match screen {
+                    Some(screen) if !screen.trim().is_empty() => screen.trim().to_string(),
+                    // The PTY may not have echoed a composed command before
+                    // Enter reaches us; in that case the input buffer is the
+                    // only copy of the command.
+                    _ if !typed.is_empty() => typed.clone(),
+                    _ => String::new(),
+                };
                 if !command.is_empty() {
-                    tab.submitted_commands.push(command);
+                    tab.pending_command = Some(PendingCommand {
+                        actual: command.clone(),
+                        typed,
+                        prefix: tab.command_prefix.clone().unwrap_or_default(),
+                        last_output: Instant::now(),
+                        watchdog: false,
+                    });
                 }
                 tab.command_buffer.clear();
+                tab.command_prefix = None;
             }
             '\u{7f}' | '\u{8}' => {
                 tab.command_buffer.pop();
             }
-            '\u{3}' | '\u{15}' => tab.command_buffer.clear(),
+            '\u{3}' | '\u{15}' => {
+                tab.command_buffer.clear();
+                tab.command_prefix = None;
+            }
             '\u{17}' => {
                 while tab
                     .command_buffer
@@ -840,6 +1016,20 @@ fn track_command_input(tab: &mut TabState, data: &[u8]) {
             _ => {}
         }
     }
+}
+
+fn screen_command(tab: &TabState) -> Option<String> {
+    let prefix = tab.command_prefix.as_ref()?;
+    let snapshot = tab.terminal.snapshot(0);
+    if snapshot.modes.alt_screen {
+        return None;
+    }
+    let (row, col) = snapshot.cursor?;
+    let line = snapshot.line_text(row);
+    let before = line.chars().take(col).collect::<String>();
+    before
+        .strip_prefix(prefix)
+        .map(|command| command.to_string())
 }
 
 fn expand_key_path(input: &str) -> String {
@@ -963,6 +1153,7 @@ impl WorkspaceService for WorkspaceState {
             }
         }
         let mut wrote = false;
+        let mut watchdog = false;
         {
             let mut tabs = self.tabs.borrow_mut();
             if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
@@ -970,6 +1161,9 @@ impl WorkspaceService for WorkspaceState {
                     return;
                 }
                 track_command_input(tab, data);
+                if submits {
+                    watchdog = true;
+                }
                 if let Some(transport) = &tab.transport {
                     if let Err(error) = transport.write(data) {
                         drop(tabs);
@@ -979,6 +1173,9 @@ impl WorkspaceService for WorkspaceState {
                     wrote = true;
                 }
             }
+        }
+        if watchdog {
+            self.start_pending_watchdog(id);
         }
         if submits && wrote {
             self.emit(WorkspaceEvent::CommandSubmitted(id));
