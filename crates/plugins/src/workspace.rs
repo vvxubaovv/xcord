@@ -843,6 +843,17 @@ impl WorkspaceState {
     }
 
     fn check_pending_command(&self, id: TerminalId, alive: &AtomicBool) {
+        // Base64 receive is already buffering raw output and can run for a
+        // long time. Resolving history during that stream adds UI work for
+        // no benefit; resolve it once the capture is closed.
+        if self
+            .output_captures
+            .borrow()
+            .get(&id)
+            .is_some_and(|capture| capture.started)
+        {
+            return;
+        }
         let mut tabs = self.tabs.borrow_mut();
         let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else {
             alive.store(false, Ordering::Relaxed);

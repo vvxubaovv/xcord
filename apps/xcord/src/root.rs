@@ -378,7 +378,6 @@ pub struct XcordApp {
     base64_capturing: bool,
     base64_last_output: Option<Instant>,
     base64_started: Option<Instant>,
-    base64_settle_generation: Cell<u64>,
     base64_timeout_generation: Cell<u64>,
     base64_error: Option<String>,
     base64_prompt: Option<String>,
@@ -659,7 +658,6 @@ impl XcordApp {
             base64_capturing: false,
             base64_last_output: None,
             base64_started: None,
-            base64_settle_generation: Cell::new(0),
             base64_timeout_generation: Cell::new(0),
             base64_error: None,
             base64_prompt: None,
@@ -1312,12 +1310,11 @@ impl XcordApp {
                 }
                 if self.base64_target == Some(id) && self.base64_capturing {
                     self.base64_last_output = Some(Instant::now());
-                    // The shell prompt is the authoritative completion signal;
-                    // the idle timer is only a fallback for unusual prompts.
+                    // The shell prompt is the authoritative completion signal.
+                    // Avoid spawning a timer per output event: a 300 MB
+                    // transfer generates thousands of timers and can stall
+                    // the UI. One watchdog below handles the idle fallback.
                     self.finish_base64_on_prompt(id, cx);
-                    if self.base64_target == Some(id) {
-                        self.schedule_base64_settle(id, 300_000, cx);
-                    }
                 }
                 if self.active == Some(id) {
                     self.terminal.update(cx, |_, cx| cx.notify());
@@ -8988,8 +8985,6 @@ impl XcordApp {
         self.base64_capturing = false;
         self.base64_last_output = None;
         self.base64_started = Some(Instant::now());
-        self.base64_settle_generation
-            .set(self.base64_settle_generation.get() + 1);
         self.base64_timeout_generation
             .set(self.base64_timeout_generation.get() + 1);
         self.base64_error = None;
@@ -9002,6 +8997,7 @@ impl XcordApp {
                 .map(|line| line.text.trim_end().to_string())
                 .filter(|line| line.chars().count() <= 200)
         });
+        log::info!("base64 capture armed: prompt={prompt:?}");
         self.base64_prompt = prompt;
         self.workspace.begin_output_capture(id);
         self.set_notice(
@@ -9019,8 +9015,6 @@ impl XcordApp {
         self.base64_last_output = None;
         self.base64_started = None;
         self.base64_prompt = None;
-        self.base64_settle_generation
-            .set(self.base64_settle_generation.get() + 1);
         self.base64_timeout_generation
             .set(self.base64_timeout_generation.get() + 1);
         if notify {
@@ -9033,16 +9027,10 @@ impl XcordApp {
         if self.base64_target != Some(id) || self.base64_capturing {
             return;
         }
+        log::info!("base64 capture command submitted for terminal {id:?}");
         self.base64_capturing = true;
         self.base64_started = Some(Instant::now());
         self.base64_last_output = None;
-        self.base64_settle_generation
-            .set(self.base64_settle_generation.get() + 1);
-        // Large transfers can exceed 300 MB. Do not finish just because the
-        // remote side paused briefly; wait for a much longer idle window.
-        // A 300 MB file becomes roughly 400 MB of Base64 output. Leave the
-        // capture open across short network stalls and slow links.
-        self.schedule_base64_settle(id, 300_000, cx);
         let generation = self.base64_timeout_generation.get() + 1;
         self.base64_timeout_generation.set(generation);
         cx.spawn(async move |this, cx| loop {
@@ -9056,7 +9044,22 @@ impl XcordApp {
                         return false;
                     }
                     app.finish_base64_on_prompt(id, cx);
-                    app.base64_target == Some(id) && app.base64_capturing
+                    if app.base64_target != Some(id) || !app.base64_capturing {
+                        return false;
+                    }
+                    let idle = app.base64_last_output.map_or_else(
+                        || {
+                            app.base64_started
+                                .is_some_and(|started| started.elapsed() >= Duration::from_secs(10))
+                        },
+                        |last| last.elapsed() >= Duration::from_secs(10),
+                    );
+                    if idle {
+                        app.finish_base64_capture(cx);
+                        false
+                    } else {
+                        true
+                    }
                 })
                 .unwrap_or(false);
             if !alive {
@@ -9065,8 +9068,7 @@ impl XcordApp {
         })
         .detach();
         cx.spawn(async move |this, cx| {
-            // Do not mistake a slow multi-hour transfer for a stuck command.
-            // The idle timer above still closes a completed capture promptly.
+            // Absolute safety net; normal completion is the shell prompt.
             Timer::after(Duration::from_secs(24 * 60 * 60)).await;
             let _ = this.update(cx, |app, cx| {
                 if app.base64_target == Some(id)
@@ -9079,23 +9081,6 @@ impl XcordApp {
         })
         .detach();
         cx.notify();
-    }
-
-    fn schedule_base64_settle(&mut self, id: TerminalId, delay_ms: u64, cx: &mut Context<Self>) {
-        let generation = self.base64_settle_generation.get() + 1;
-        self.base64_settle_generation.set(generation);
-        cx.spawn(async move |this, cx| {
-            Timer::after(Duration::from_millis(delay_ms)).await;
-            let _ = this.update(cx, |app, cx| {
-                if app.base64_target == Some(id)
-                    && app.base64_capturing
-                    && app.base64_settle_generation.get() == generation
-                {
-                    app.finish_base64_capture(cx);
-                }
-            });
-        })
-        .detach();
     }
 
     fn finish_base64_on_prompt(&mut self, id: TerminalId, cx: &mut Context<Self>) {
@@ -9119,7 +9104,18 @@ impl XcordApp {
         else {
             return;
         };
-        if !prompt.is_empty() && last.text.trim_end().ends_with(&prompt) {
+        let text = last.text.trim_end();
+        // Do not require the exact prompt captured before the command: `cd`,
+        // `sudo -i`, or a shell hook can change the directory/user segment.
+        // Base64 data cannot contain these prompt marker characters, so a
+        // trailing shell marker is a reliable completion signal.
+        let prompt_marker = text.ends_with('$')
+            || text.ends_with('#')
+            || text.ends_with('%')
+            || text.ends_with('>')
+            || text.ends_with('❯')
+            || text.ends_with('λ');
+        if (!prompt.is_empty() && text.ends_with(&prompt)) || prompt_marker {
             self.finish_base64_capture(cx);
         }
     }
@@ -9132,8 +9128,6 @@ impl XcordApp {
         self.base64_last_output = None;
         self.base64_started = None;
         self.base64_prompt = None;
-        self.base64_settle_generation
-            .set(self.base64_settle_generation.get() + 1);
         self.base64_timeout_generation
             .set(self.base64_timeout_generation.get() + 1);
         let raw_bytes = self.workspace.take_output_capture(id).unwrap_or_default();
