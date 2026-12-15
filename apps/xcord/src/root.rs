@@ -381,6 +381,7 @@ pub struct XcordApp {
     base64_timeout_generation: Cell<u64>,
     base64_error: Option<String>,
     base64_prompt: Option<String>,
+    base64_filename: Option<String>,
 
     quick_commands_open: bool,
     quick_search: Entity<TextInput>,
@@ -661,6 +662,7 @@ impl XcordApp {
             base64_timeout_generation: Cell::new(0),
             base64_error: None,
             base64_prompt: None,
+            base64_filename: None,
             quick_commands_open: false,
             quick_search,
             quick_name,
@@ -8985,6 +8987,7 @@ impl XcordApp {
         self.base64_capturing = false;
         self.base64_last_output = None;
         self.base64_started = Some(Instant::now());
+        self.base64_filename = None;
         self.base64_timeout_generation
             .set(self.base64_timeout_generation.get() + 1);
         self.base64_error = None;
@@ -9028,6 +9031,10 @@ impl XcordApp {
             return;
         }
         log::info!("base64 capture command submitted for terminal {id:?}");
+        self.base64_filename = self
+            .workspace
+            .last_command(id)
+            .and_then(|command| filename_from_command(&command));
         self.base64_capturing = true;
         self.base64_started = Some(Instant::now());
         self.base64_last_output = None;
@@ -9131,6 +9138,7 @@ impl XcordApp {
         self.base64_timeout_generation
             .set(self.base64_timeout_generation.get() + 1);
         let raw_bytes = self.workspace.take_output_capture(id).unwrap_or_default();
+        let preferred_name = self.base64_filename.take();
         let download_dir = configured_download_dir(&self.settings);
         let download_ask = self.settings.download_ask;
         let download_reveal = self.settings.download_reveal;
@@ -9140,7 +9148,8 @@ impl XcordApp {
             let raw_len = raw_bytes.len();
             let raw = String::from_utf8_lossy(&raw_bytes);
             match decode_base64_output(&raw) {
-                Ok((name, bytes)) => {
+                Ok((decoded_name, bytes)) => {
+                    let name = preferred_name.unwrap_or(decoded_name);
                     let bytes_len = bytes.len();
                     match save_base64_file(&name, &bytes, &download_dir) {
                         Ok(path) => Base64CaptureOutcome::Saved {
@@ -13247,7 +13256,7 @@ fn base64_filename(lines: &[&str], start: usize) -> String {
             }
         }
     }
-    for line in lines[..start].iter().rev().take(6) {
+    for line in lines[..start].iter().rev().take(20) {
         if line.contains("base64") {
             if let Some(name) = filename_from_command(line) {
                 return sanitize_filename(&name);
@@ -13258,29 +13267,131 @@ fn base64_filename(lines: &[&str], start: usize) -> String {
 }
 
 fn filename_from_command(line: &str) -> Option<String> {
-    let tokens = line.split_whitespace().collect::<Vec<_>>();
-    for token in tokens.iter().rev() {
-        let token = token.trim_matches(|ch| ch == '"' || ch == '\'' || ch == ';');
-        if token.is_empty()
-            || token.starts_with('-')
-            || token == "|"
-            || token == ">"
-            || token == ">>"
-            || token == "base64"
-            || token == "cat"
-            || token == "sudo"
-        {
-            continue;
+    let tokens = shell_command_tokens(line);
+    if let Some(name) = filename_from_tokens(&tokens) {
+        return Some(name);
+    }
+    // Nested SSH commands are often quoted as one argument:
+    //   ssh node "base64 /tmp/abc.txt"
+    // The outer tokenizer keeps that entire argument as one token, so parse
+    // whitespace-containing tokens once more.
+    for token in &tokens {
+        if token.chars().any(char::is_whitespace) {
+            let nested = shell_command_tokens(token);
+            if let Some(name) = filename_from_tokens(&nested) {
+                return Some(name);
+            }
         }
-        if !token.contains('.') && !token.contains('/') && !token.contains('\\') {
-            continue;
-        }
-        if token.contains('@') || token.contains('$') {
-            continue;
-        }
-        return Some(token.to_string());
     }
     None
+}
+
+fn filename_from_tokens(tokens: &[String]) -> Option<String> {
+    let base_index = tokens
+        .iter()
+        .rposition(|token| token == "base64" || token.ends_with("/base64"))?;
+    let mut index = base_index + 1;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        match token {
+            "|" | ";" | "&&" | "||" | "&" | ">" | ">>" | "&>" | "2>" | "2>>" | "1>" | "1>>" => {
+                return None
+            }
+            "<" => {
+                return tokens
+                    .get(index + 1)
+                    .filter(|name| !name.is_empty())
+                    .cloned();
+            }
+            "--" => return tokens.get(index + 1).cloned(),
+            "-w" | "--wrap" => {
+                index += 2;
+                continue;
+            }
+            value if value.starts_with("--wrap=") => {
+                index += 1;
+                continue;
+            }
+            value if value.starts_with('-') => {
+                index += 1;
+                continue;
+            }
+            value if value.starts_with('<') && value.len() > 1 => {
+                return Some(value[1..].to_string());
+            }
+            value if !value.is_empty() => return Some(value.to_string()),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Lightweight shell word splitting for parsing the command line on the
+/// terminal, including multiple spaces, tabs, quotes and backslash escapes.
+fn shell_command_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let flush = |tokens: &mut Vec<String>, current: &mut String| {
+        if !current.is_empty() {
+            tokens.push(std::mem::take(current));
+        }
+    };
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            } else if ch == '\\' && active == '"' {
+                escaped = true;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            ' ' | '\t' | '\r' | '\n' => flush(&mut tokens, &mut current),
+            '"' | '\'' => quote = Some(ch),
+            '\\' => escaped = true,
+            '|' | ';' | '&' | '>' | '<' => {
+                let fd = if ch == '>'
+                    && !current.is_empty()
+                    && current.chars().all(|c| c.is_ascii_digit())
+                {
+                    let fd = std::mem::take(&mut current);
+                    format!("{fd}>")
+                } else {
+                    flush(&mut tokens, &mut current);
+                    String::new()
+                };
+                if !fd.is_empty() {
+                    if chars.peek() == Some(&'>') {
+                        chars.next();
+                        tokens.push(format!("{fd}>"));
+                    } else {
+                        tokens.push(fd);
+                    }
+                } else if ch == '>' && chars.peek() == Some(&'>') {
+                    chars.next();
+                    tokens.push(">>".into());
+                } else if ch == '&' && chars.peek() == Some(&'>') {
+                    chars.next();
+                    tokens.push("&>".into());
+                } else {
+                    tokens.push(ch.to_string());
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    flush(&mut tokens, &mut current);
+    tokens
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -13801,8 +13912,8 @@ mod quick_command_tests {
 #[cfg(test)]
 mod base64_capture_tests {
     use super::{
-        configured_download_dir, decode_base64_output, move_saved_file, save_base64_file,
-        shell_quote, Base64DecodeError,
+        configured_download_dir, decode_base64_output, filename_from_command, move_saved_file,
+        save_base64_file, shell_command_tokens, shell_quote, Base64DecodeError,
     };
     use xcord_store::Settings;
 
@@ -13862,6 +13973,82 @@ mod base64_capture_tests {
         assert_eq!(std::fs::read(&moved).unwrap(), b"hello");
         assert!(!saved.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_filenames_with_spaces_tabs_and_quotes() {
+        assert_eq!(
+            filename_from_command("xubao@xbc:~$ base64    abc.txt"),
+            Some("abc.txt".into())
+        );
+        assert_eq!(
+            filename_from_command("base64\t\t/path/to/report.txt"),
+            Some("/path/to/report.txt".into())
+        );
+        assert_eq!(
+            filename_from_command("base64 --wrap=0 'my report.txt'"),
+            Some("my report.txt".into())
+        );
+        assert_eq!(
+            filename_from_command("base64 \"a b.txt\" > out.bin"),
+            Some("a b.txt".into())
+        );
+        assert_eq!(filename_from_command("base64 abc"), Some("abc".into()));
+    }
+
+    #[test]
+    fn parses_nested_ssh_base64_command() {
+        assert_eq!(
+            filename_from_command("ssh -i key xubao@node \"base64 /tmp/abc.txt\""),
+            Some("/tmp/abc.txt".into())
+        );
+        assert_eq!(
+            filename_from_command("ssh -i key xubao@node 'base64 -w 0 /var/log/report.txt'"),
+            Some("/var/log/report.txt".into())
+        );
+    }
+
+    #[test]
+    fn parses_base64_options_and_redirection() {
+        assert_eq!(
+            filename_from_command("base64 -w 0 abc.txt"),
+            Some("abc.txt".into())
+        );
+        assert_eq!(
+            filename_from_command("/usr/bin/base64 --decode < input.log"),
+            Some("input.log".into())
+        );
+        assert_eq!(
+            filename_from_command("base64 -w0 abc.txt | ssh other"),
+            Some("abc.txt".into())
+        );
+    }
+
+    #[test]
+    fn does_not_treat_prompt_or_redirect_as_filename() {
+        assert_eq!(filename_from_command("xubao@host:~$ cd /tmp"), None);
+        assert_eq!(filename_from_command("base64 -w 0 2>/dev/null"), None);
+        assert_eq!(filename_from_command("base64 > out.txt"), None);
+    }
+
+    #[test]
+    fn shell_tokens_preserve_quoted_words() {
+        assert_eq!(
+            shell_command_tokens("base64\t\"a b.txt\" '<input file>'"),
+            vec!["base64", "a b.txt", "<input file>"]
+        );
+    }
+
+    #[test]
+    fn missing_suffix_gets_numbered() {
+        let dir = std::env::temp_dir().join(format!("xcord-duplicate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = save_base64_file("abc.txt", b"one", &dir).unwrap();
+        let second = save_base64_file("abc.txt", b"two", &dir).unwrap();
+        assert_eq!(first.file_name().unwrap(), "abc.txt");
+        assert_eq!(second.file_name().unwrap(), "abc (1).txt");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

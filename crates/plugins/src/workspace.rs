@@ -206,6 +206,7 @@ struct TabState {
     command_buffer: Vec<char>,
     command_prefix: Option<String>,
     pending_command: Option<PendingCommand>,
+    last_command: Option<String>,
     submitted_commands: Vec<String>,
 }
 
@@ -398,6 +399,7 @@ impl WorkspaceState {
                 command_buffer: Vec::new(),
                 command_prefix: None,
                 pending_command: None,
+                last_command: None,
                 submitted_commands: Vec::new(),
             });
         }
@@ -988,6 +990,7 @@ fn track_command_input(tab: &mut TabState, data: &[u8]) {
                     _ if !typed.is_empty() => typed.clone(),
                     _ => String::new(),
                 };
+                tab.last_command = (!command.is_empty()).then(|| command.clone());
                 if !command.is_empty() {
                     tab.pending_command = Some(PendingCommand {
                         actual: command.clone(),
@@ -1199,6 +1202,14 @@ impl WorkspaceService for WorkspaceState {
             .find(|tab| tab.id == id)
             .map(|tab| std::mem::take(&mut tab.submitted_commands))
             .unwrap_or_default()
+    }
+
+    fn last_command(&self, id: TerminalId) -> Option<String> {
+        self.tabs
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.last_command.clone())
     }
 
     fn begin_output_capture(&self, id: TerminalId) {
