@@ -452,6 +452,7 @@ const APP_ZH: &[(&str, &str)] = &[
     ("Select an automation script.", "请选择自动化脚本。"),
     ("Automation script not found.", "找不到自动化脚本。"),
     ("Missing script", "脚本已丢失"),
+    ("Script file missing", "脚本文件不存在"),
     ("Fix the syntax error before running.", "请先修复语法错误再运行。"),
     ("Quick command bar", "快捷命令栏"),
     ("Action", "动作类型"),

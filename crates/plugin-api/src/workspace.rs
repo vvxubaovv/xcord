@@ -144,6 +144,9 @@ pub trait WorkspaceService {
     fn write(&self, id: TerminalId, data: &[u8]);
     /// Commands submitted since the last call, oldest first.
     fn take_submitted_commands(&self, id: TerminalId) -> Vec<String>;
+
+    /// The actual command line currently being executed for this terminal.
+    fn last_command(&self, id: TerminalId) -> Option<String>;
     fn resize(&self, id: TerminalId, cols: u16, rows: u16);
 
     /// Begin buffering raw terminal output for a one-shot capture. The buffer
