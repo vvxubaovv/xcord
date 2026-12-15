@@ -7332,6 +7332,59 @@ impl XcordApp {
             .child(self.automation_help.clone())
     }
 
+    /// Reload the selected script from disk for each run. If the editor has
+    /// unsaved edits, save those first; otherwise external file changes win.
+    fn sync_automation_source_from_disk(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(script) = self.automation_selected_script() else {
+            self.automation_error = Some(self.tr("Select a script first."));
+            return false;
+        };
+        let disk_source = match std::fs::read_to_string(&script.path) {
+            Ok(source) => source
+                .strip_prefix('\u{feff}')
+                .unwrap_or(&source)
+                .to_string(),
+            Err(error) => {
+                self.automation_error = Some(format!("Could not read script file: {error}"));
+                return false;
+            }
+        };
+        let editor_value = self
+            .automation_editor
+            .as_ref()
+            .map(|editor| editor.read(cx).value().to_string());
+        let source = match editor_value {
+            Some(value) if value != self.automation_source => {
+                if let Err(error) = std::fs::write(&script.path, &value) {
+                    self.automation_error = Some(format!("Could not save script file: {error}"));
+                    return false;
+                }
+                self.automation_source = value.clone();
+                value
+            }
+            Some(_) => {
+                self.automation_source = disk_source.clone();
+                if let Some(editor) = self.automation_editor.clone() {
+                    editor.update(cx, |editor, cx| editor.set_value(disk_source.clone(), cx));
+                }
+                self.automation_editor_revision = 0;
+                disk_source
+            }
+            None => {
+                self.automation_source = disk_source.clone();
+                disk_source
+            }
+        };
+        let diagnostic = self.automation.validate(&source);
+        if let Some(editor) = self.automation_editor.clone() {
+            let line = diagnostic.as_ref().map(|diagnostic| diagnostic.line);
+            editor.update(cx, |editor, cx| editor.set_error_line(line, cx));
+        }
+        self.automation_diagnostic = diagnostic;
+        self.automation_error = None;
+        true
+    }
+
     fn reload_automation_source(&mut self, cx: &mut Context<Self>) {
         self.automation_source = self
             .automation_selected
@@ -7559,8 +7612,19 @@ impl XcordApp {
     }
 
     fn start_automation(&mut self, cx: &mut Context<Self>) {
-        if self.automation_editor.is_some() {
-            self.save_automation_source(cx);
+        let Some(id) = self.automation_selected.clone() else {
+            self.automation_error = Some(self.tr("Select a script first."));
+            cx.notify();
+            return;
+        };
+        let Some(tab) = self.active else {
+            self.automation_error = Some(self.tr("Open a terminal tab first."));
+            cx.notify();
+            return;
+        };
+        if !self.sync_automation_source_from_disk(cx) {
+            cx.notify();
+            return;
         }
         if let Some(diagnostic) = self.automation_diagnostic.as_ref() {
             self.automation_error = Some(format!(
@@ -7575,16 +7639,6 @@ impl XcordApp {
             cx.notify();
             return;
         }
-        let Some(id) = self.automation_selected.clone() else {
-            self.automation_error = Some(self.tr("Select a script first."));
-            cx.notify();
-            return;
-        };
-        let Some(tab) = self.active else {
-            self.automation_error = Some(self.tr("Open a terminal tab first."));
-            cx.notify();
-            return;
-        };
         match self.automation.run(&id, tab) {
             Ok(run) => {
                 self.automation_run_id = Some(run.run_id);
@@ -7598,7 +7652,10 @@ impl XcordApp {
     }
 
     fn stop_automation(&mut self, cx: &mut Context<Self>) {
-        if let Some(run_id) = self.automation_run_id {
+        let run_id = self
+            .automation_run_id
+            .or_else(|| self.automation_run.as_ref().map(|run| run.run_id));
+        if let Some(run_id) = run_id {
             self.automation.stop(run_id);
             self.automation_run = self.automation.run_snapshot(run_id);
         }
@@ -7630,7 +7687,9 @@ impl XcordApp {
             editor.update(cx, |editor, cx| editor.set_active_line(line, cx));
         }
         self.automation_run = Some(run);
-        if changed && self.automation_open {
+        if changed {
+            // Keep the quick bar's running stop control up to date even when
+            // the automation panel is closed.
             cx.notify();
         }
     }
@@ -7638,12 +7697,21 @@ impl XcordApp {
     fn on_automation_event(&mut self, event: AutomationEvent, cx: &mut Context<Self>) {
         match event {
             AutomationEvent::Changed { run_id } => {
-                if self.automation_run_id == Some(run_id) {
+                if self.automation_run_id == Some(run_id)
+                    || self
+                        .automation_run
+                        .as_ref()
+                        .is_some_and(|run| run.run_id == run_id)
+                {
                     self.automation_run = self.automation.run_snapshot(run_id);
                     self.automation_tick(cx);
                     if self.automation_open {
                         cx.notify();
                     }
+                } else if let Some(run) = self.automation.active_run() {
+                    self.automation_run_id = Some(run.run_id);
+                    self.automation_run = Some(run);
+                    self.automation_tick(cx);
                 }
             }
             AutomationEvent::ScriptsChanged => {
@@ -10154,10 +10222,30 @@ impl XcordApp {
             )
     }
 
+    fn snippet_matches_run(&self, snippet: &Snippet, run: &ScriptRunSnapshot) -> bool {
+        if !snippet.script_id.is_empty() && run.script_id == snippet.script_id {
+            return true;
+        }
+        if !snippet.script_file.is_empty() {
+            let snippet_path = Path::new(&snippet.script_file);
+            return run.script_id == snippet.script_file
+                || Path::new(&run.script_id) == snippet_path
+                || snippet_path.file_stem().and_then(|stem| stem.to_str())
+                    == Some(run.script_name.as_str());
+        }
+        false
+    }
+
     fn render_quick_command_bar(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.theme();
         let snippets = self.sessions.snippets();
         let scripts = self.automation.scripts();
+        let running_run = self
+            .automation_run
+            .as_ref()
+            .filter(|run| run.status == RunStatus::Running)
+            .cloned();
+        let mut running_shown = false;
         let mut buttons = div()
             .id("quick-command-buttons")
             .flex()
@@ -10177,25 +10265,43 @@ impl XcordApp {
         for snippet in snippets {
             let is_script = snippet.action == SnippetAction::Script;
             let label = self.snippet_label(&snippet.name);
-            let label = if is_script {
-                let script = if !snippet.script_file.trim().is_empty() {
-                    Path::new(&snippet.script_file)
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| self.tr("Script file"))
+            let script_name = if is_script {
+                if !snippet.script_file.trim().is_empty() {
+                    let path = Path::new(&snippet.script_file);
+                    if path.is_file() {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| self.tr("Script file"))
+                    } else {
+                        self.tr("Script file missing")
+                    }
                 } else {
                     scripts
                         .iter()
                         .find(|script| script.id == snippet.script_id)
                         .map(|script| script.name.clone())
                         .unwrap_or_else(|| self.tr("Missing script"))
-                };
-                format!("▶ {label} · {script}")
+                }
+            } else {
+                String::new()
+            };
+            let running_here = running_run
+                .as_ref()
+                .is_some_and(|run| self.snippet_matches_run(&snippet, run));
+            if running_here {
+                running_shown = true;
+            }
+            let label = if running_here {
+                format!("\u{25a0} {} \u{b7} {script_name}", self.tr("Stop"))
+            } else if is_script {
+                format!("\u{25b6} {label} \u{b7} {script_name}")
             } else {
                 format!("$ {label}")
             };
-            let color = if is_script {
+            let color = if running_here {
+                theme.danger
+            } else if is_script {
                 theme.success
             } else {
                 theme.accent
@@ -10210,20 +10316,34 @@ impl XcordApp {
                     .py_1()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgbc(if is_script { color } else { theme.border }))
-                    .bg(if is_script {
+                    .border_color(rgbc(if running_here || is_script {
+                        color
+                    } else {
+                        theme.border
+                    }))
+                    .bg(if running_here {
+                        rgba(color, 0.14)
+                    } else if is_script {
                         rgba(color, 0.10)
                     } else {
                         rgba(theme.panel_alt, 0.0)
                     })
                     .text_size(px(9.5))
-                    .text_color(rgbc(if is_script { color } else { theme.foreground }))
+                    .text_color(rgbc(if running_here || is_script {
+                        color
+                    } else {
+                        theme.foreground
+                    }))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgbc(theme.panel_alt)))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.execute_quick_command(click_snippet.clone(), cx);
+                            if running_here {
+                                this.stop_automation(cx);
+                            } else {
+                                this.execute_quick_command(click_snippet.clone(), cx);
+                            }
                         }),
                     )
                     .on_mouse_up(
@@ -10234,6 +10354,31 @@ impl XcordApp {
                         }),
                     )
                     .child(label),
+            );
+        }
+        if let Some(run) = running_run.as_ref().filter(|_| !running_shown) {
+            buttons = buttons.child(
+                div()
+                    .id("quick-stop-running")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgbc(theme.danger))
+                    .bg(rgba(theme.danger, 0.14))
+                    .text_size(px(9.5))
+                    .text_color(rgbc(theme.danger))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme.danger, 0.22)))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.stop_automation(cx)),
+                    )
+                    .child(format!(
+                        "\u{25a0} {} \u{b7} {}",
+                        self.tr("Stop"),
+                        run.script_name
+                    )),
             );
         }
         buttons = buttons.child(
@@ -10252,7 +10397,7 @@ impl XcordApp {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.new_quick_button(cx)),
                 )
-                .child(format!("＋ {}", self.tr("New"))),
+                .child(format!("+ {}", self.tr("New"))),
         );
         div()
             .h(px(self.settings.quick_bar_height.clamp(28.0, 180.0)))
@@ -10365,12 +10510,27 @@ impl XcordApp {
             let selected = self.quick_editing.as_deref() == Some(snippet.id.as_str());
             let is_script = snippet.action == SnippetAction::Script;
             let detail = if is_script {
-                let name = scripts
-                    .iter()
-                    .find(|script| script.id == snippet.script_id)
-                    .map(|script| script.name.clone())
-                    .unwrap_or_else(|| self.tr("Missing script"));
-                format!("▶ {name}")
+                if !snippet.script_file.trim().is_empty() {
+                    let path = Path::new(&snippet.script_file);
+                    if path.is_file() {
+                        format!(
+                            "▶ {}",
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| self.tr("Script file"))
+                        )
+                    } else {
+                        format!("▶ {}", self.tr("Script file missing"))
+                    }
+                } else {
+                    let name = scripts
+                        .iter()
+                        .find(|script| script.id == snippet.script_id)
+                        .map(|script| script.name.clone())
+                        .unwrap_or_else(|| self.tr("Missing script"));
+                    format!("▶ {name}")
+                }
             } else {
                 snippet.command.clone()
             };
