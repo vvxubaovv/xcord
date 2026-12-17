@@ -8,6 +8,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
@@ -30,6 +32,7 @@ use xcord_plugin_api::{
 };
 use xcord_store::{AuthKind, HostKeyPolicy, SessionProfile, Settings, Snippet, SnippetAction};
 
+use crate::base64_stream::{spawn_worker, Base64WorkerEvent};
 use crate::detached_terminal::DetachedTerminal;
 use crate::script_editor::ScriptEditor;
 use crate::selectable_text::SelectableText;
@@ -307,6 +310,17 @@ impl UiHost for UiHostImpl {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Base64Progress {
+    raw: u64,
+    decoded: u64,
+}
+
+struct Base64StreamHandle {
+    data_tx: std::sync::mpsc::Sender<Vec<u8>>,
+    cancel: Arc<AtomicBool>,
+}
+
 struct HistoryTooltip {
     text: String,
     theme: Theme,
@@ -376,12 +390,12 @@ pub struct XcordApp {
 
     base64_target: Option<TerminalId>,
     base64_capturing: bool,
-    base64_last_output: Option<Instant>,
-    base64_started: Option<Instant>,
     base64_timeout_generation: Cell<u64>,
     base64_error: Option<String>,
     base64_prompt: Option<String>,
     base64_filename: Option<String>,
+    base64_progress: Option<Base64Progress>,
+    base64_stream: Option<Base64StreamHandle>,
 
     quick_commands_open: bool,
     quick_search: Entity<TextInput>,
@@ -657,12 +671,12 @@ impl XcordApp {
             b64_upload_tab: None,
             base64_target: None,
             base64_capturing: false,
-            base64_last_output: None,
-            base64_started: None,
             base64_timeout_generation: Cell::new(0),
             base64_error: None,
             base64_prompt: None,
             base64_filename: None,
+            base64_progress: None,
+            base64_stream: None,
             quick_commands_open: false,
             quick_search,
             quick_name,
@@ -1084,9 +1098,13 @@ impl XcordApp {
         {
             self.base64_target = None;
             self.base64_capturing = false;
-            self.base64_last_output = None;
-            self.base64_started = None;
             self.base64_prompt = None;
+            self.base64_progress = None;
+            if let Some(handle) = self.base64_stream.take() {
+                handle.cancel.store(true, Ordering::Relaxed);
+            }
+            self.base64_timeout_generation
+                .set(self.base64_timeout_generation.get() + 1);
         }
         {
             let live = self.tabs.iter().map(|tab| tab.id).collect::<HashSet<_>>();
@@ -1300,6 +1318,14 @@ impl XcordApp {
             }
         }
         match event {
+            WorkspaceEvent::CaptureChunk { terminal, data } => {
+                if self.base64_capturing && self.base64_target == Some(terminal) {
+                    if let Some(handle) = &self.base64_stream {
+                        let _ = handle.data_tx.send(data);
+                    }
+                }
+                return;
+            }
             WorkspaceEvent::Notice { level, message } => {
                 self.set_notice(level, message);
             }
@@ -1309,14 +1335,6 @@ impl XcordApp {
                     if let Some(text) = self.workspace.history_text(id) {
                         self.automation.update_terminal(id, text);
                     }
-                }
-                if self.base64_target == Some(id) && self.base64_capturing {
-                    self.base64_last_output = Some(Instant::now());
-                    // The shell prompt is the authoritative completion signal.
-                    // Avoid spawning a timer per output event: a 300 MB
-                    // transfer generates thousands of timers and can stall
-                    // the UI. One watchdog below handles the idle fallback.
-                    self.finish_base64_on_prompt(id, cx);
                 }
                 if self.active == Some(id) {
                     self.terminal.update(cx, |_, cx| cx.notify());
@@ -4444,6 +4462,8 @@ impl XcordApp {
             } else if self.b64_upload_open {
                 self.close_b64_upload(cx);
                 cx.stop_propagation();
+            } else if self.base64_progress.is_some() {
+                self.cancel_base64_capture(cx, true);
             } else if self.base64_error.is_some() {
                 self.base64_error = None;
                 cx.notify();
@@ -9052,9 +9072,9 @@ impl XcordApp {
         }
         self.base64_target = Some(id);
         self.base64_capturing = false;
-        self.base64_last_output = None;
-        self.base64_started = Some(Instant::now());
         self.base64_filename = None;
+        self.base64_progress = None;
+        self.base64_stream = None;
         self.base64_timeout_generation
             .set(self.base64_timeout_generation.get() + 1);
         self.base64_error = None;
@@ -9078,13 +9098,22 @@ impl XcordApp {
     }
 
     fn cancel_base64_capture(&mut self, cx: &mut Context<Self>, notify: bool) {
+        let capturing = self.base64_capturing;
+        if let Some(handle) = self.base64_stream.take() {
+            handle.cancel.store(true, Ordering::Relaxed);
+        }
         if let Some(id) = self.base64_target.take() {
             self.workspace.take_output_capture(id);
+            if capturing {
+                self.workspace.feed_display(id, b"\r\n");
+                if let Some(prompt) = self.base64_prompt.take() {
+                    self.workspace.feed_display(id, prompt.as_bytes());
+                }
+            }
         }
         self.base64_capturing = false;
-        self.base64_last_output = None;
-        self.base64_started = None;
         self.base64_prompt = None;
+        self.base64_progress = None;
         self.base64_timeout_generation
             .set(self.base64_timeout_generation.get() + 1);
         if notify {
@@ -9103,187 +9132,202 @@ impl XcordApp {
             .last_command(id)
             .and_then(|command| filename_from_command(&command));
         self.base64_capturing = true;
-        self.base64_started = Some(Instant::now());
-        self.base64_last_output = None;
+        self.base64_progress = Some(Base64Progress::default());
         let generation = self.base64_timeout_generation.get() + 1;
         self.base64_timeout_generation.set(generation);
-        cx.spawn(async move |this, cx| loop {
-            Timer::after(Duration::from_secs(1)).await;
-            let alive = this
-                .update(cx, |app, cx| {
-                    if app.base64_target != Some(id)
-                        || !app.base64_capturing
-                        || app.base64_timeout_generation.get() != generation
-                    {
-                        return false;
-                    }
-                    app.finish_base64_on_prompt(id, cx);
-                    if app.base64_target != Some(id) || !app.base64_capturing {
-                        return false;
-                    }
-                    let idle = app.base64_last_output.map_or_else(
-                        || {
-                            app.base64_started
-                                .is_some_and(|started| started.elapsed() >= Duration::from_secs(10))
-                        },
-                        |last| last.elapsed() >= Duration::from_secs(10),
-                    );
-                    if idle {
-                        app.finish_base64_capture(cx);
-                        false
-                    } else {
-                        true
-                    }
-                })
-                .unwrap_or(false);
-            if !alive {
-                break;
+        let (data_tx, data_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (events_tx, events_rx) = async_channel::bounded::<Base64WorkerEvent>(128);
+        let directory = configured_download_dir(&self.settings);
+        let preferred_name = self.base64_filename.clone();
+        let expected_prompt = self.base64_prompt.clone();
+        match spawn_worker(
+            data_rx,
+            cancel.clone(),
+            events_tx,
+            directory,
+            preferred_name,
+            expected_prompt,
+        ) {
+            Ok(_thread) => {
+                self.base64_stream = Some(Base64StreamHandle { data_tx, cancel });
             }
-        })
-        .detach();
+            Err(error) => {
+                self.base64_target = None;
+                self.base64_capturing = false;
+                self.base64_progress = None;
+                self.workspace.take_output_capture(id);
+                self.base64_error = Some(error);
+                cx.notify();
+                return;
+            }
+        }
         cx.spawn(async move |this, cx| {
-            // Absolute safety net; normal completion is the shell prompt.
-            Timer::after(Duration::from_secs(24 * 60 * 60)).await;
-            let _ = this.update(cx, |app, cx| {
-                if app.base64_target == Some(id)
-                    && app.base64_capturing
-                    && app.base64_timeout_generation.get() == generation
-                {
-                    app.finish_base64_capture(cx);
+            while let Ok(event) = events_rx.recv().await {
+                let keep = this
+                    .update(cx, |app, cx| {
+                        if app.base64_timeout_generation.get() != generation
+                            || app.base64_target != Some(id)
+                        {
+                            return false;
+                        }
+                        match event {
+                            Base64WorkerEvent::Progress { raw, decoded } => {
+                                app.base64_progress = Some(Base64Progress { raw, decoded });
+                                cx.notify();
+                                true
+                            }
+                            Base64WorkerEvent::Finished {
+                                result,
+                                prompt,
+                                prompt_raw,
+                            } => {
+                                app.finish_base64_worker(
+                                    id, generation, result, prompt, prompt_raw, cx,
+                                );
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
                 }
-            });
+            }
         })
         .detach();
         cx.notify();
     }
 
-    fn finish_base64_on_prompt(&mut self, id: TerminalId, cx: &mut Context<Self>) {
-        let Some(prompt) = self.base64_prompt.clone() else {
-            return;
-        };
-        let Some(started) = self.base64_started else {
-            return;
-        };
-        if started.elapsed() < Duration::from_millis(1_200) {
+    fn finish_base64_worker(
+        &mut self,
+        id: TerminalId,
+        generation: u64,
+        result: Result<PathBuf, String>,
+        prompt: Option<String>,
+        prompt_raw: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.base64_timeout_generation.get() != generation || self.base64_target != Some(id) {
             return;
         }
-        let Some(snapshot) = self.workspace.snapshot(id) else {
-            return;
-        };
-        let Some(last) = snapshot
-            .lines
-            .iter()
-            .rev()
-            .find(|line| !line.text.trim().is_empty())
-        else {
-            return;
-        };
-        let text = last.text.trim_end();
-        // Do not require the exact prompt captured before the command: `cd`,
-        // `sudo -i`, or a shell hook can change the directory/user segment.
-        // Base64 data cannot contain these prompt marker characters, so a
-        // trailing shell marker is a reliable completion signal.
-        let prompt_marker = text.ends_with('$')
-            || text.ends_with('#')
-            || text.ends_with('%')
-            || text.ends_with('>')
-            || text.ends_with('❯')
-            || text.ends_with('λ');
-        if (!prompt.is_empty() && text.ends_with(&prompt)) || prompt_marker {
-            self.finish_base64_capture(cx);
-        }
-    }
-
-    fn finish_base64_capture(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.base64_target.take() else {
-            return;
-        };
+        self.base64_target = None;
         self.base64_capturing = false;
-        self.base64_last_output = None;
-        self.base64_started = None;
-        self.base64_prompt = None;
+        self.base64_progress = None;
+        self.base64_stream = None;
         self.base64_timeout_generation
             .set(self.base64_timeout_generation.get() + 1);
-        let raw_bytes = self.workspace.take_output_capture(id).unwrap_or_default();
-        let preferred_name = self.base64_filename.take();
-        let download_dir = configured_download_dir(&self.settings);
-        let download_ask = self.settings.download_ask;
-        let download_reveal = self.settings.download_reveal;
-        self.set_notice(NoticeLevel::Info, self.tr("Decoding Base64 file…"));
-        cx.notify();
-        let task = cx.background_executor().spawn(async move {
-            let raw_len = raw_bytes.len();
-            let raw = String::from_utf8_lossy(&raw_bytes);
-            match decode_base64_output(&raw) {
-                Ok((decoded_name, bytes)) => {
-                    let name = preferred_name.unwrap_or(decoded_name);
-                    let bytes_len = bytes.len();
-                    match save_base64_file(&name, &bytes, &download_dir) {
-                        Ok(path) => Base64CaptureOutcome::Saved {
-                            path,
-                            raw_len,
-                            bytes_len,
-                        },
-                        Err(error) => Base64CaptureOutcome::SaveError(error),
-                    }
-                }
-                Err(error) => Base64CaptureOutcome::DecodeError(error),
+        self.workspace.take_output_capture(id);
+        self.workspace.feed_display(id, b"\r\n");
+        if let Some(mut raw) = prompt_raw {
+            while raw
+                .last()
+                .is_some_and(|byte| *byte == b'\r' || *byte == b'\n')
+            {
+                raw.pop();
             }
-        });
-        cx.spawn(async move |this, cx| {
-            let outcome = task.await;
-            let _ = this.update(cx, |app, cx| {
-                match outcome {
-                    Base64CaptureOutcome::DecodeError(Base64DecodeError::Empty) => {
-                        app.base64_error =
-                            Some(app.tr("The command produced no output. Base64 parsing failed."));
+            if !raw.is_empty() {
+                self.workspace.feed_display(id, &raw);
+            }
+        } else {
+            let prompt = prompt.or_else(|| self.base64_prompt.take());
+            if let Some(prompt) = prompt {
+                self.workspace.feed_display(id, prompt.as_bytes());
+            }
+        }
+        self.base64_filename = None;
+        match result {
+            Ok(path) => {
+                if self.settings.download_ask {
+                    self.prompt_move_saved_file(path, cx);
+                } else {
+                    if self.settings.download_reveal {
+                        reveal_in_file_manager(&path.to_string_lossy());
                     }
-                    Base64CaptureOutcome::DecodeError(Base64DecodeError::NotFound) => {
-                        app.base64_error =
-                            Some(app.tr("No Base64 text found in the command output."));
-                    }
-                    Base64CaptureOutcome::DecodeError(Base64DecodeError::Invalid(error)) => {
-                        app.base64_error = Some(
-                            app.tr_args("Base64 data is invalid: {error}", &[("error", error)]),
-                        );
-                    }
-                    Base64CaptureOutcome::SaveError(error) => {
-                        app.base64_error =
-                            Some(app.tr_args(
-                                "Could not save decoded file: {error}",
-                                &[("error", error)],
-                            ));
-                    }
-                    Base64CaptureOutcome::Saved {
-                        path,
-                        raw_len,
-                        bytes_len,
-                    } => {
-                        log::info!(
-                            "base64 capture decoded: raw={} bytes, output={} bytes",
-                            raw_len,
-                            bytes_len
-                        );
-                        if download_ask {
-                            app.prompt_move_saved_file(path, cx);
-                        } else {
-                            if download_reveal {
-                                reveal_in_file_manager(&path.to_string_lossy());
-                            }
-                            app.set_notice(
-                                NoticeLevel::Success,
-                                app.tr_args(
-                                    "Base64 file saved: {path}",
-                                    &[("path", path.to_string_lossy().into_owned())],
-                                ),
-                            );
-                        }
-                    }
+                    self.set_notice(
+                        NoticeLevel::Success,
+                        self.tr_args(
+                            "Base64 file saved: {path}",
+                            &[("path", path.to_string_lossy().into_owned())],
+                        ),
+                    );
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            }
+            Err(error) => {
+                self.base64_error =
+                    Some(self.tr_args("Base64 receive failed: {error}", &[("error", error)]));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_base64_progress(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme();
+        let progress = self.base64_progress.unwrap_or_default();
+        let mb = |bytes: u64| format!("{:.2} MB", bytes as f64 / 1_048_576.0);
+        modal_shell(
+            div()
+                .w(px(520.))
+                .p_4()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgbc(theme.accent))
+                .bg(rgbc(theme.panel))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgbc(theme.foreground))
+                        .child(self.tr("Receiving Base64 file")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgbc(theme.muted))
+                        .child(self.tr(
+                            "Output is captured in the background; the terminal is not scrolled.",
+                        )),
+                )
+                .child(
+                    div()
+                        .h(px(6.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(rgbc(theme.border))
+                        .child(
+                            div()
+                                .h_full()
+                                .w_full()
+                                .rounded_full()
+                                .bg(rgbc(theme.accent)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.))
+                        .text_color(rgbc(theme.foreground))
+                        .child(format!("{} {}", self.tr("Decoded:"), mb(progress.decoded)))
+                        .child(format!(
+                            "{} {}",
+                            self.tr("Base64 received:"),
+                            mb(progress.raw)
+                        )),
+                )
+                .child(div().flex().justify_end().child(
+                    primary_button(self.tr("Cancel receive"), theme).on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.cancel_base64_capture(cx, true);
+                        }),
+                    ),
+                )),
+        )
     }
 
     fn render_base64_error(&self, cx: &mut Context<Self>) -> Div {
@@ -13076,6 +13120,8 @@ impl Render for XcordApp {
             modal_shell(self.render_automation(cx))
         } else if self.b64_upload_open {
             modal_shell(self.render_b64_upload(cx))
+        } else if self.base64_progress.is_some() {
+            modal_shell(self.render_base64_progress(cx))
         } else if self.base64_error.is_some() {
             modal_shell(self.render_base64_error(cx))
         } else if self.quick_commands_open {
@@ -13428,7 +13474,7 @@ fn base64_filename(lines: &[&str], start: usize) -> String {
 fn filename_from_command(line: &str) -> Option<String> {
     let tokens = shell_command_tokens(line);
     if let Some(name) = filename_from_tokens(&tokens) {
-        return Some(name);
+        return Some(leaf_filename(&name));
     }
     // Nested SSH commands are often quoted as one argument:
     //   ssh node "base64 /tmp/abc.txt"
@@ -13438,11 +13484,19 @@ fn filename_from_command(line: &str) -> Option<String> {
         if token.chars().any(char::is_whitespace) {
             let nested = shell_command_tokens(token);
             if let Some(name) = filename_from_tokens(&nested) {
-                return Some(name);
+                return Some(leaf_filename(&name));
             }
         }
     }
     None
+}
+
+fn leaf_filename(name: &str) -> String {
+    Path::new(name)
+        .file_name()
+        .and_then(|part| part.to_str())
+        .unwrap_or(name)
+        .to_string()
 }
 
 fn filename_from_tokens(tokens: &[String]) -> Option<String> {
@@ -14142,7 +14196,7 @@ mod base64_capture_tests {
         );
         assert_eq!(
             filename_from_command("base64\t\t/path/to/report.txt"),
-            Some("/path/to/report.txt".into())
+            Some("report.txt".into())
         );
         assert_eq!(
             filename_from_command("base64 --wrap=0 'my report.txt'"),
@@ -14159,11 +14213,23 @@ mod base64_capture_tests {
     fn parses_nested_ssh_base64_command() {
         assert_eq!(
             filename_from_command("ssh -i key xubao@node \"base64 /tmp/abc.txt\""),
-            Some("/tmp/abc.txt".into())
+            Some("abc.txt".into())
         );
         assert_eq!(
             filename_from_command("ssh -i key xubao@node 'base64 -w 0 /var/log/report.txt'"),
-            Some("/var/log/report.txt".into())
+            Some("report.txt".into())
+        );
+    }
+
+    #[test]
+    fn parses_absolute_path_filename() {
+        assert_eq!(
+            filename_from_command("base64 /tmp/xx/cc/a.txt"),
+            Some("a.txt".into())
+        );
+        assert_eq!(
+            filename_from_command("base64    /var/spool/foo/a.txt"),
+            Some("a.txt".into())
         );
     }
 

@@ -486,6 +486,21 @@ impl WorkspaceState {
                 }
             }
             TransportEvent::Output(data) => {
+                // While a Base64 capture is active, keep the terminal display
+                // frozen and hand raw bytes to the streaming worker. This
+                // avoids both rendering huge output and copying scrollback.
+                let streaming = self
+                    .output_captures
+                    .borrow()
+                    .get(&id)
+                    .is_some_and(|capture| capture.started);
+                if streaming {
+                    self.emit(WorkspaceEvent::CaptureChunk {
+                        terminal: id,
+                        data: data.to_vec(),
+                    });
+                    return;
+                }
                 let mut raw = None;
                 let mut upload_requested = false;
                 let mut saved_paths = Vec::new();
@@ -1227,6 +1242,15 @@ impl WorkspaceService for WorkspaceState {
             .borrow_mut()
             .remove(&id)
             .map(|capture| capture.buffer)
+    }
+
+    fn feed_display(&self, id: TerminalId, data: &[u8]) {
+        let mut tabs = self.tabs.borrow_mut();
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.terminal.feed(data);
+            drop(tabs);
+            self.emit(WorkspaceEvent::Dirty(id));
+        }
     }
 
     fn zmodem_upload(&self, id: TerminalId, paths: Vec<String>) -> std::result::Result<(), String> {

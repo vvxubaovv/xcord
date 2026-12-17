@@ -106,6 +106,11 @@ pub enum WorkspaceEvent {
     /// The submitted command has been resolved from the actual shell line,
     /// including Tab completion and history recall.
     CommandResolved(TerminalId),
+    /// Raw terminal output captured for a streaming Base64 receive.
+    CaptureChunk {
+        terminal: TerminalId,
+        data: Vec<u8>,
+    },
     /// A received file was written to disk.
     FileSaved {
         terminal: TerminalId,
@@ -154,6 +159,9 @@ pub trait WorkspaceService {
     fn begin_output_capture(&self, id: TerminalId);
     /// Take and clear the captured output (if any).
     fn take_output_capture(&self, id: TerminalId) -> Option<Vec<u8>>;
+
+    /// Feed terminal display bytes locally without sending them to the PTY.
+    fn feed_display(&self, id: TerminalId, data: &[u8]);
 
     /// Send local files to a remote `rz` that is already waiting.
     fn zmodem_upload(&self, id: TerminalId, paths: Vec<String>) -> Result<(), String>;

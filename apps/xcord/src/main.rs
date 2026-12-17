@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app_log;
+mod base64_stream;
 mod detached_terminal;
 mod ime;
 mod markdown;

@@ -172,6 +172,15 @@ const APP_ZH: &[(&str, &str)] = &[
     ("Uses", "使用次数"),
     ("Last used", "最近使用"),
     ("Decoding Base64 file…", "正在解码 Base64 文件…"),
+    ("Receiving Base64 file", "正在接收 Base64 文件"),
+    (
+        "Output is captured in the background; the terminal is not scrolled.",
+        "输出在后台流式接收，终端不会滚动。",
+    ),
+    ("Decoded:", "已写入:"),
+    ("Base64 received:", "已接收 Base64:"),
+    ("Cancel receive", "取消接收"),
+    ("Base64 receive failed: {error}", "Base64 接收失败: {error}"),
     (
         "Maximum saved commands per terminal.",
         "每个终端最多保存的命令条数。",
