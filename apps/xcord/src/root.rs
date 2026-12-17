@@ -1305,7 +1305,7 @@ impl XcordApp {
             }
             WorkspaceEvent::Dirty(id) => {
                 let automation_terminal = self.automation_run.as_ref().map(|run| run.terminal);
-                if automation_terminal == Some(id) {
+                if automation_terminal == Some(id) && self.base64_target != Some(id) {
                     if let Some(text) = self.workspace.history_text(id) {
                         self.automation.update_terminal(id, text);
                     }
@@ -7670,11 +7670,10 @@ impl XcordApp {
         let Some(run) = self.automation.run_snapshot(run_id) else {
             return;
         };
-        if run.status == RunStatus::Running {
-            if let Some(text) = self.workspace.history_text(run.terminal) {
-                self.automation.update_terminal(run.terminal, text);
-            }
-        }
+        // Terminal output is pushed from WorkspaceEvent::Dirty. Do not copy
+        // the entire scrollback every 80 ms here: while an automation script
+        // stays running, a large Base64 stream made this quadratic and froze
+        // the UI for minutes.
         let changed = self.automation_run.as_ref().is_none_or(|previous| {
             previous.status != run.status
                 || previous.logs.len() != run.logs.len()
